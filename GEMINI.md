@@ -6,7 +6,7 @@
 
 ## 1. Project Overview & Tech Stack
 
-**HuntMemory (HMem)** (`com.yervant.huntmem`, `versionName = "4.0.0"`, `versionCode = 400`) is an ARM64-only (`arm64-v8a` / `aarch64-linux-android`) process memory scanner, editor, and Lua 5.4 scripting overlay for **Android 10+ (API 29+)**. It pairs a **Kotlin + Jetpack Compose** presentation layer with a **Rust Edition 2024** native engine (`libhmem_jni.so`) running inside a `libsu` `UID 0` daemon, interfacing with kernel space via the external **[HuntMemory-KPM (HMKPM)](https://github.com/Yervant7/HuntMemory-KPM)** KernelPatch module.
+**HuntMemory (HMem)** (`com.yervant.huntmem`, `versionName = "4.1.0"`, `versionCode = 410`) is an ARM64-only (`arm64-v8a` / `aarch64-linux-android`) process memory scanner, editor, and Lua 5.4 scripting overlay for **Android 10+ (API 29+)**. It pairs a **Kotlin + Jetpack Compose** presentation layer with a **Rust Edition 2024** native engine (`libhmem_jni.so`) running inside a `libsu` `UID 0` daemon, interfacing with kernel space via the external **[HuntMemory-KPM (HMKPM)](https://github.com/Yervant7/HuntMemory-KPM)** KernelPatch module.
 
 ### Build & Dependency Versions
 
