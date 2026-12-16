@@ -293,6 +293,8 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeGet
                 "supports_enum_regions": (info.features & kpm::HMKPM_FEATURE_ENUM_REGIONS) != 0,
                 "supports_scan_ext": (info.features & kpm::HMKPM_FEATURE_SCAN_EXT) != 0,
                 "supports_fsnotify_filter": (info.features & kpm::HMKPM_FEATURE_FSNOTIFY_FILTER) != 0,
+                "supports_enum_vmas": (info.features & kpm::HMKPM_FEATURE_ENUM_VMAS) != 0,
+                "supports_fsnotify_ctl": (info.features & kpm::HMKPM_FEATURE_FSNOTIFY_CTL) != 0,
             })
             .to_string(),
             Err(e) => serde_json::json!({
@@ -304,6 +306,110 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeGet
         },
     ));
 
+    let json_str = res.unwrap_or_else(|_| "{\"available\":false,\"error\":\"panic\"}".to_string());
+    to_jstring(env, &json_str)
+}
+
+fn fsnotify_status_to_json(res: Result<kpm::HmkpmFsnotifyStatus, String>) -> String {
+    match res {
+        Ok(st) => serde_json::json!({
+            "available": true,
+            "hooked": st.hooked,
+            "mode": st.mode_str(),
+            "mode_code": st.mode,
+            "uids": st.uids,
+        })
+        .to_string(),
+        Err(e) => serde_json::json!({
+            "available": false,
+            "error": e,
+        })
+        .to_string(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeGetFsnotifyStatus(
+    unowned_env: EnvUnowned,
+    _class: JClass,
+) -> jstring {
+    // SAFETY: `unowned_env` is a valid JNI environment pointer provided by the JVM for this call.
+    let mut guard = unsafe { AttachGuard::from_unowned(unowned_env.as_raw()) };
+    let env = guard.borrow_env_mut();
+
+    let res = catch_unwind(|| fsnotify_status_to_json(kpm::fsnotify_get_status()));
+    let json_str = res.unwrap_or_else(|_| "{\"available\":false,\"error\":\"panic\"}".to_string());
+    to_jstring(env, &json_str)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeSetFsnotifyMode(
+    unowned_env: EnvUnowned,
+    _class: JClass,
+    mode: jint,
+) -> jstring {
+    // SAFETY: `unowned_env` is a valid JNI environment pointer provided by the JVM for this call.
+    let mut guard = unsafe { AttachGuard::from_unowned(unowned_env.as_raw()) };
+    let env = guard.borrow_env_mut();
+
+    let res = catch_unwind(|| {
+        if !(0..=2).contains(&mode) {
+            return fsnotify_status_to_json(Err(format!("Invalid fsnotify mode: {mode}")));
+        }
+        fsnotify_status_to_json(kpm::fsnotify_set_mode(mode as u8))
+    });
+    let json_str = res.unwrap_or_else(|_| "{\"available\":false,\"error\":\"panic\"}".to_string());
+    to_jstring(env, &json_str)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeSetFsnotifyUids(
+    unowned_env: EnvUnowned,
+    _class: JClass,
+    uids_arr: jni::objects::JIntArray,
+) -> jstring {
+    // SAFETY: `unowned_env` is a valid JNI environment pointer provided by the JVM for this call.
+    let mut guard = unsafe { AttachGuard::from_unowned(unowned_env.as_raw()) };
+    let env = guard.borrow_env_mut();
+
+    let raw_uids = if uids_arr.is_null() {
+        Vec::new()
+    } else {
+        match uids_arr.len(env) {
+            Ok(0) => Vec::new(),
+            Ok(len) if len <= kpm::HMKPM_FSNOTIFY_MAX_UIDS => {
+                let mut buf = vec![0i32; len];
+                if uids_arr.get_region(env, 0, &mut buf).is_err() {
+                    return to_jstring(
+                        env,
+                        "{\"available\":false,\"error\":\"Failed to read UID array\"}",
+                    );
+                }
+                buf
+            }
+            Ok(len) => {
+                let err_json = fsnotify_status_to_json(Err(format!(
+                    "fsnotify UID count {len} exceeds max {}",
+                    kpm::HMKPM_FSNOTIFY_MAX_UIDS
+                )));
+                return to_jstring(env, &err_json);
+            }
+            Err(_) => {
+                return to_jstring(env, "{\"available\":false,\"error\":\"Invalid UID array\"}");
+            }
+        }
+    };
+
+    let res = catch_unwind(|| {
+        let mut parsed = Vec::with_capacity(raw_uids.len());
+        for raw in raw_uids {
+            if raw < 0 {
+                return fsnotify_status_to_json(Err(format!("Invalid negative UID: {raw}")));
+            }
+            parsed.push(raw as u32);
+        }
+        fsnotify_status_to_json(kpm::fsnotify_set_uids(&parsed))
+    });
     let json_str = res.unwrap_or_else(|_| "{\"available\":false,\"error\":\"panic\"}".to_string());
     to_jstring(env, &json_str)
 }

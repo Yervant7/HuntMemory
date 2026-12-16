@@ -18,7 +18,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-//! Userspace client for the HMKPM (KernelPatch Module) v3.0.0+.
+//! Userspace client for the HMKPM (KernelPatch Module) v3.1.0.
 //!
 //! ## Channel
 //! `getresuid` syscall using custom command magics:
@@ -32,6 +32,8 @@
 //! - `HMKPM_MAGIC_READ_CHAIN` (In-kernel batched pointer-chain resolution and optional leaf read)
 //! - `HMKPM_MAGIC_SCAN_REFINE` (In-kernel candidate refinement and compaction)
 //! - `HMKPM_MAGIC_ENUM_REGIONS` (In-kernel hardware page-table mapped-region enumeration)
+//! - `HMKPM_MAGIC_ENUM_VMAS` (Optional BTF-gated VMA / Maple Tree enumeration with names)
+//! - `HMKPM_MAGIC_FSNOTIFY_CTL` (Runtime `/proc` fsnotify filter mode and caller-UID allowlist control)
 //!
 //! The kernel performs virtual address translation using the target process's `pgd` (`task->mm->pgd`),
 //! eliminating userspace PFN translation overhead.
@@ -42,12 +44,12 @@ use crate::logger;
 use std::sync::RwLock;
 
 pub const HMKPM_VERSION_MAJOR: u16 = 3;
-pub const HMKPM_VERSION_MINOR: u16 = 0;
+pub const HMKPM_VERSION_MINOR: u16 = 1;
 pub const HMKPM_VERSION_PATCH: u16 = 0;
 pub const HMKPM_VERSION_CODE: u32 = ((HMKPM_VERSION_MAJOR as u32) << 16)
     | ((HMKPM_VERSION_MINOR as u32) << 8)
     | (HMKPM_VERSION_PATCH as u32);
-pub const HMKPM_VERSION_STR: &str = "3.0.0";
+pub const HMKPM_VERSION_STR: &str = "3.1.0";
 
 pub const HMKPM_MAGIC: u64 = 0x0048_4D4B_504D;
 pub const HMKPM_MAGIC_READ: u64 = HMKPM_MAGIC + 1;
@@ -59,7 +61,9 @@ pub const HMKPM_MAGIC_SCAN_KERNEL: u64 = HMKPM_MAGIC + 6;
 pub const HMKPM_MAGIC_READ_CHAIN: u64 = HMKPM_MAGIC + 7;
 pub const HMKPM_MAGIC_SCAN_REFINE: u64 = HMKPM_MAGIC + 8;
 pub const HMKPM_MAGIC_ENUM_REGIONS: u64 = HMKPM_MAGIC + 9;
-pub const HMKPM_MAGIC_MAX: u64 = HMKPM_MAGIC_ENUM_REGIONS;
+pub const HMKPM_MAGIC_ENUM_VMAS: u64 = HMKPM_MAGIC + 10;
+pub const HMKPM_MAGIC_FSNOTIFY_CTL: u64 = HMKPM_MAGIC + 11;
+pub const HMKPM_MAGIC_MAX: u64 = HMKPM_MAGIC_FSNOTIFY_CTL;
 
 // Feature Flags
 pub const HMKPM_FEATURE_READ: u64 = 1 << 0;
@@ -74,6 +78,8 @@ pub const HMKPM_FEATURE_SCAN_REFINE: u64 = 1 << 8;
 pub const HMKPM_FEATURE_ENUM_REGIONS: u64 = 1 << 9;
 pub const HMKPM_FEATURE_SCAN_EXT: u64 = 1 << 10;
 pub const HMKPM_FEATURE_FSNOTIFY_FILTER: u64 = 1 << 11;
+pub const HMKPM_FEATURE_ENUM_VMAS: u64 = 1 << 12;
+pub const HMKPM_FEATURE_FSNOTIFY_CTL: u64 = 1 << 13;
 pub const HMKPM_ALL_FEATURES: u64 = HMKPM_FEATURE_READ
     | HMKPM_FEATURE_WRITE
     | HMKPM_FEATURE_READ_BATCH
@@ -97,7 +103,7 @@ pub const HMKPM_SW_PAN_MANUAL_TTBR0: u8 = 2;
 
 pub const HMKPM_FSNOTIFY_OFF: u8 = 0;
 pub const HMKPM_FSNOTIFY_GLOBAL: u8 = 1;
-pub const HMKPM_FSNOTIFY_CALLER_PIDS: u8 = 2;
+pub const HMKPM_FSNOTIFY_CALLER_UIDS: u8 = 2;
 
 // Page Flags for V2P
 pub const HMKPM_PAGE_FLAG_PRESENT: u32 = 1 << 0;
@@ -182,6 +188,37 @@ pub const HMKPM_ENUM_FLAG_EXEC_ONLY: u32 = 1 << 1;
 pub const HMKPM_ENUM_FLAGS_MASK: u32 = HMKPM_ENUM_FLAG_WRITABLE_ONLY | HMKPM_ENUM_FLAG_EXEC_ONLY;
 pub const HMKPM_MAX_ENUM_REGIONS: usize = 16384;
 
+// VMA Enumeration (Layer 2, BTF-Gated) Flags & Limits
+pub const HMKPM_VMA_FLAG_READ: u32 = 1 << 0;
+pub const HMKPM_VMA_FLAG_WRITE: u32 = 1 << 1;
+pub const HMKPM_VMA_FLAG_EXEC: u32 = 1 << 2;
+pub const HMKPM_VMA_FLAG_SHARED: u32 = 1 << 3;
+pub const HMKPM_VMA_FLAG_FILE_BACKED: u32 = 1 << 4;
+pub const HMKPM_VMA_FLAG_ANON_NAMED: u32 = 1 << 5;
+pub const HMKPM_VMA_FLAG_SPECIAL: u32 = 1 << 6;
+pub const HMKPM_VMA_FLAG_NAME_TRUNCATED: u32 = 1 << 7;
+
+pub const HMKPM_ENUM_VMA_FLAG_WRITABLE_ONLY: u32 = 1 << 0;
+pub const HMKPM_ENUM_VMA_FLAG_EXEC_ONLY: u32 = 1 << 1;
+pub const HMKPM_ENUM_VMA_FLAG_FILE_ONLY: u32 = 1 << 2;
+pub const HMKPM_ENUM_VMA_FLAG_ANON_ONLY: u32 = 1 << 3;
+pub const HMKPM_ENUM_VMA_FLAGS_MASK: u32 = HMKPM_ENUM_VMA_FLAG_WRITABLE_ONLY
+    | HMKPM_ENUM_VMA_FLAG_EXEC_ONLY
+    | HMKPM_ENUM_VMA_FLAG_FILE_ONLY
+    | HMKPM_ENUM_VMA_FLAG_ANON_ONLY;
+pub const HMKPM_MAX_ENUM_VMAS: usize = 8192;
+pub const HMKPM_VMA_NAME_MAX: usize = 256;
+
+// /proc fsnotify Filter Control Operations & Limits
+pub const HMKPM_FSNOTIFY_OP_GET_STATUS: u32 = 0;
+pub const HMKPM_FSNOTIFY_OP_SET_MODE: u32 = 1;
+pub const HMKPM_FSNOTIFY_OP_ADD_UID: u32 = 2;
+pub const HMKPM_FSNOTIFY_OP_DEL_UID: u32 = 3;
+pub const HMKPM_FSNOTIFY_OP_CLEAR_UIDS: u32 = 4;
+pub const HMKPM_FSNOTIFY_OP_SET_UIDS: u32 = 5;
+pub const HMKPM_FSNOTIFY_MAX_UIDS: usize = 16;
+pub const HMKPM_FSNOTIFY_INVALID_UID: u32 = 0xFFFF_FFFF;
+
 pub const HMKPM_MAX_SINGLE_SIZE: usize = 64 * 1024 * 1024;
 pub const HMKPM_MAX_ENTRY_SIZE: usize = 64 * 1024 * 1024;
 pub const HMKPM_MAX_BATCH_ENTRIES: usize = 65536;
@@ -223,11 +260,17 @@ pub const HMKPM_REFINE_HDR_SIZE: usize = 48;
 pub const HMKPM_ENUM_HDR_SIZE: usize = 40;
 /// Entry size for `hmkpm_region_entry` (24 bytes).
 pub const HMKPM_REGION_ENTRY_SIZE: usize = 24;
+/// Header size for `hmkpm_vma_hdr` (40 bytes).
+pub const HMKPM_VMA_HDR_SIZE: usize = 40;
+/// Entry size for `hmkpm_vma_entry` (288 bytes).
+pub const HMKPM_VMA_ENTRY_SIZE: usize = 288;
+/// Control payload size for `hmkpm_fsnotify_ctl` (88 bytes).
+pub const HMKPM_FSNOTIFY_CTL_SIZE: usize = 88;
 
 #[allow(dead_code)]
 const SYS_GETRESUID: libc::c_long = 148;
 
-/// Version and runtime telemetry layout matching `struct hmkpm_version_info` in KPM v3.0.0 (80 bytes).
+/// Version and runtime telemetry layout matching `struct hmkpm_version_info` in KPM v3.1.0 (80 bytes).
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HmkpmVersionInfo {
@@ -285,11 +328,7 @@ impl HmkpmVersionInfo {
     }
 
     pub fn fsnotify_mode_str(&self) -> &'static str {
-        match self.fsnotify_mode {
-            HMKPM_FSNOTIFY_GLOBAL => "global",
-            HMKPM_FSNOTIFY_CALLER_PIDS => "pids",
-            _ => "off",
-        }
+        fsnotify_mode_to_str(self.fsnotify_mode)
     }
 
     pub fn kver_string(&self) -> String {
@@ -466,7 +505,7 @@ pub struct HmkpmEnumHdr {
     pub next_va: u64,
 }
 
-/// Mapped-region entry — layout identical to `struct hmkpm_region_entry` in KPM v3.0.0 (24 bytes).
+/// Mapped-region entry — layout identical to `struct hmkpm_region_entry` in KPM v3.1.0 (24 bytes).
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HmkpmRegionEntry {
@@ -474,6 +513,95 @@ pub struct HmkpmRegionEntry {
     pub size: u64,
     pub flags: u32,
     pub _pad: u32,
+}
+
+/// VMA enumeration (Layer 2) header — layout identical to `struct hmkpm_vma_hdr` in KPM v3.1.0 (40 bytes).
+#[repr(C, align(8))]
+#[derive(Clone, Copy, Debug)]
+pub struct HmkpmVmaHdr {
+    pub pid: i32,
+    pub flags: u32,
+    pub start_va: u64,
+    pub end_va: u64,
+    pub max_entries: u32,
+    pub entries_found: u32,
+    pub next_va: u64,
+}
+
+/// VMA enumeration (Layer 2) entry — layout identical to `struct hmkpm_vma_entry` in KPM v3.1.0 (288 bytes).
+#[repr(C, align(8))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HmkpmVmaEntry {
+    pub start_va: u64,
+    pub end_va: u64,
+    pub file_offset: u64,
+    pub flags: u32,
+    pub name_len: u16,
+    pub _pad: u16,
+    pub name: [u8; HMKPM_VMA_NAME_MAX],
+}
+
+impl Default for HmkpmVmaEntry {
+    fn default() -> Self {
+        Self {
+            start_va: 0,
+            end_va: 0,
+            file_offset: 0,
+            flags: 0,
+            name_len: 0,
+            _pad: 0,
+            name: [0u8; HMKPM_VMA_NAME_MAX],
+        }
+    }
+}
+
+impl HmkpmVmaEntry {
+    /// Decodes the NUL-terminated VMA name bounded by `name_len` and `HMKPM_VMA_NAME_MAX`.
+    pub fn name_string(&self) -> String {
+        let declared = (self.name_len as usize).min(self.name.len());
+        let nul_pos = self.name[..declared]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(declared);
+        String::from_utf8_lossy(&self.name[..nul_pos]).into_owned()
+    }
+}
+
+/// `/proc` fsnotify filter control payload — layout identical to `struct hmkpm_fsnotify_ctl` in KPM v3.1.0 (88 bytes).
+#[repr(C, align(8))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HmkpmFsnotifyCtl {
+    pub op: u32,
+    pub mode: u32,
+    pub uid: u32,
+    pub uid_count: u32,
+    pub hooked: u32,
+    pub flags: u32,
+    pub uids: [u32; HMKPM_FSNOTIFY_MAX_UIDS],
+}
+
+impl Default for HmkpmFsnotifyCtl {
+    fn default() -> Self {
+        Self {
+            op: HMKPM_FSNOTIFY_OP_GET_STATUS,
+            mode: HMKPM_FSNOTIFY_OFF as u32,
+            uid: HMKPM_FSNOTIFY_INVALID_UID,
+            uid_count: 0,
+            hooked: 0,
+            flags: 0,
+            uids: [HMKPM_FSNOTIFY_INVALID_UID; HMKPM_FSNOTIFY_MAX_UIDS],
+        }
+    }
+}
+
+/// Converts a raw `HMKPM_FSNOTIFY_*` mode value into its canonical string identifier.
+#[inline]
+pub const fn fsnotify_mode_to_str(mode: u8) -> &'static str {
+    match mode {
+        HMKPM_FSNOTIFY_GLOBAL => "global",
+        HMKPM_FSNOTIFY_CALLER_UIDS => "uids",
+        _ => "off",
+    }
 }
 
 const _: () = assert!(std::mem::size_of::<HmkpmVersionInfo>() == HMKPM_VERSION_INFO_SIZE);
@@ -520,6 +648,20 @@ const _: () = assert!(std::mem::offset_of!(HmkpmEnumHdr, regions_found) == 28);
 const _: () = assert!(std::mem::offset_of!(HmkpmEnumHdr, next_va) == 32);
 const _: () = assert!(std::mem::size_of::<HmkpmRegionEntry>() == HMKPM_REGION_ENTRY_SIZE);
 const _: () = assert!(std::mem::align_of::<HmkpmRegionEntry>() == 8);
+const _: () = assert!(std::mem::size_of::<HmkpmVmaHdr>() == HMKPM_VMA_HDR_SIZE);
+const _: () = assert!(std::mem::align_of::<HmkpmVmaHdr>() == 8);
+const _: () = assert!(std::mem::offset_of!(HmkpmVmaHdr, entries_found) == 28);
+const _: () = assert!(std::mem::offset_of!(HmkpmVmaHdr, next_va) == 32);
+const _: () = assert!(std::mem::size_of::<HmkpmVmaEntry>() == HMKPM_VMA_ENTRY_SIZE);
+const _: () = assert!(std::mem::align_of::<HmkpmVmaEntry>() == 8);
+const _: () = assert!(std::mem::offset_of!(HmkpmVmaEntry, flags) == 24);
+const _: () = assert!(std::mem::offset_of!(HmkpmVmaEntry, name_len) == 28);
+const _: () = assert!(std::mem::offset_of!(HmkpmVmaEntry, name) == 32);
+const _: () = assert!(std::mem::size_of::<HmkpmFsnotifyCtl>() == HMKPM_FSNOTIFY_CTL_SIZE);
+const _: () = assert!(std::mem::align_of::<HmkpmFsnotifyCtl>() == 8);
+const _: () = assert!(std::mem::offset_of!(HmkpmFsnotifyCtl, hooked) == 16);
+const _: () = assert!(std::mem::offset_of!(HmkpmFsnotifyCtl, flags) == 20);
+const _: () = assert!(std::mem::offset_of!(HmkpmFsnotifyCtl, uids) == 24);
 
 /// Stack buffer with strict 8-byte alignment to prevent unaligned memory access penalties in the kernel.
 #[repr(C, align(8))]
@@ -699,7 +841,7 @@ pub fn invalidate_version_cache() {
     *guard = None;
 }
 
-/// Validates the magic response, ABI struct size, and pinned v3.0.0 version metadata.
+/// Validates the magic response, ABI struct size, and pinned v3.1.0 version metadata.
 pub(crate) fn validate_version_info(ret: i64, info: &HmkpmVersionInfo) -> Result<(), String> {
     let magic_low = (ret as u64) & 0x00FF_FFFF_FFFF;
     if ret < 0 || magic_low != HMKPM_MAGIC {
@@ -734,7 +876,7 @@ pub(crate) fn validate_version_info(ret: i64, info: &HmkpmVersionInfo) -> Result
     Ok(())
 }
 
-/// Internal uncached HMKPM v3.0.0 syscall probe.
+/// Internal uncached HMKPM v3.1.0 syscall probe.
 fn probe_version_uncached() -> Result<HmkpmVersionInfo, String> {
     let mut info = HmkpmVersionInfo::default();
     let info_ptr = &mut info as *mut HmkpmVersionInfo as *mut u8;
@@ -2029,6 +2171,262 @@ pub fn enum_regions(
     Ok(all)
 }
 
+/// Enumerates a single page of named VMAs via Layer 2 `HMKPM_MAGIC_ENUM_VMAS` (BTF-gated).
+///
+/// Returns `(entries, next_va)` where `next_va == 0` indicates enumeration is complete.
+pub fn enum_vmas_page(
+    pid: u32,
+    flags: u32,
+    start_va: u64,
+    end_va: u64,
+    max_entries: usize,
+) -> Result<(Vec<HmkpmVmaEntry>, u64), String> {
+    if pid == 0 {
+        return Err("PID cannot be 0".to_string());
+    }
+    if (flags & !HMKPM_ENUM_VMA_FLAGS_MASK) != 0 {
+        return Err(format!("Invalid enum_vmas flags: 0x{flags:x}"));
+    }
+    if (flags & (HMKPM_ENUM_VMA_FLAG_FILE_ONLY | HMKPM_ENUM_VMA_FLAG_ANON_ONLY))
+        == (HMKPM_ENUM_VMA_FLAG_FILE_ONLY | HMKPM_ENUM_VMA_FLAG_ANON_ONLY)
+    {
+        return Err(
+            "Invalid enum_vmas flags: FILE_ONLY and ANON_ONLY are mutually exclusive".to_string(),
+        );
+    }
+    if max_entries == 0 || max_entries > HMKPM_MAX_ENUM_VMAS {
+        return Err(format!(
+            "Invalid enum_vmas max_entries {max_entries} (must be 1..={HMKPM_MAX_ENUM_VMAS})"
+        ));
+    }
+
+    let entries_bytes = max_entries * HMKPM_VMA_ENTRY_SIZE;
+    let total_len = HMKPM_VMA_HDR_SIZE + entries_bytes;
+    let mut buf = AlignedHeapBuf::new(total_len);
+
+    let hdr_ptr = buf.as_mut_ptr() as *mut HmkpmVmaHdr;
+    // SAFETY: `buf` is 8-byte aligned and has length `total_len >= HMKPM_VMA_HDR_SIZE` (40).
+    unsafe {
+        std::ptr::write(
+            hdr_ptr,
+            HmkpmVmaHdr {
+                pid: pid as i32,
+                flags,
+                start_va,
+                end_va,
+                max_entries: max_entries as u32,
+                entries_found: 0,
+                next_va: 0,
+            },
+        );
+    }
+
+    // SAFETY: `buf` is a valid 8-byte aligned buffer allocated with `total_len` bytes.
+    let ret = unsafe { kpm_syscall(HMKPM_MAGIC_ENUM_VMAS, buf.as_mut_ptr(), total_len as u64) };
+    if ret != 0 {
+        return Err(format!(
+            "HMKPM enum_vmas failed: pid={pid} start=0x{start_va:x} end=0x{end_va:x} ret={ret} errno={}",
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    // SAFETY: `hdr_ptr` points to the 8-byte aligned `HmkpmVmaHdr` at the start of `buf`.
+    let hdr_read = unsafe { &*hdr_ptr };
+    let found = (hdr_read.entries_found as usize).min(max_entries);
+    let next_va = hdr_read.next_va;
+
+    let mut entries = Vec::with_capacity(found);
+    // SAFETY: `HMKPM_VMA_HDR_SIZE` (40) is 8-byte aligned and within `buf`.
+    let entries_read_ptr = unsafe { buf.as_ptr().add(HMKPM_VMA_HDR_SIZE) as *const HmkpmVmaEntry };
+    for i in 0..found {
+        // SAFETY: `i < found <= max_entries` and `entries_read_ptr` holds kernel-written entries.
+        entries.push(unsafe { *entries_read_ptr.add(i) });
+    }
+
+    Ok((entries, next_va))
+}
+
+/// Enumerates all VMAs in `[start_va, end_va)` via paginated `HMKPM_MAGIC_ENUM_VMAS` calls
+/// (`end_va == 0` walks the entire user VA space).
+pub fn enum_vmas(
+    pid: u32,
+    flags: u32,
+    start_va: u64,
+    end_va: u64,
+) -> Result<Vec<HmkpmVmaEntry>, String> {
+    const PAGE_CAP: usize = 1024;
+    let mut all = Vec::new();
+    let mut cur_start = start_va;
+
+    loop {
+        let (page, next_va) = enum_vmas_page(pid, flags, cur_start, end_va, PAGE_CAP)?;
+        all.extend(page);
+
+        if next_va == 0 || (end_va != 0 && next_va >= end_va) || next_va <= cur_start {
+            break;
+        }
+        cur_start = next_va;
+    }
+
+    Ok(all)
+}
+
+/// Parsed snapshot returned by `HMKPM_MAGIC_FSNOTIFY_CTL`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HmkpmFsnotifyStatus {
+    pub hooked: bool,
+    pub mode: u8,
+    pub uids: Vec<u32>,
+}
+
+impl HmkpmFsnotifyStatus {
+    pub fn mode_str(&self) -> &'static str {
+        fsnotify_mode_to_str(self.mode)
+    }
+}
+
+fn validate_fsnotify_req(req: &HmkpmFsnotifyCtl) -> Result<(), String> {
+    if req.flags != 0 {
+        return Err(format!("Invalid fsnotify flags: 0x{:x}", req.flags));
+    }
+    match req.op {
+        HMKPM_FSNOTIFY_OP_GET_STATUS | HMKPM_FSNOTIFY_OP_CLEAR_UIDS => Ok(()),
+        HMKPM_FSNOTIFY_OP_SET_MODE => {
+            if req.mode > HMKPM_FSNOTIFY_CALLER_UIDS as u32 {
+                return Err(format!("Invalid fsnotify mode: {}", req.mode));
+            }
+            Ok(())
+        }
+        HMKPM_FSNOTIFY_OP_ADD_UID | HMKPM_FSNOTIFY_OP_DEL_UID => {
+            if req.uid == HMKPM_FSNOTIFY_INVALID_UID {
+                return Err("Invalid caller UID (0xFFFFFFFF sentinel)".to_string());
+            }
+            Ok(())
+        }
+        HMKPM_FSNOTIFY_OP_SET_UIDS => {
+            let count = req.uid_count as usize;
+            if count > HMKPM_FSNOTIFY_MAX_UIDS {
+                return Err(format!(
+                    "fsnotify UID count {count} exceeds max {HMKPM_FSNOTIFY_MAX_UIDS}"
+                ));
+            }
+            for &uid in &req.uids[..count] {
+                if uid == HMKPM_FSNOTIFY_INVALID_UID {
+                    return Err("Invalid caller UID (0xFFFFFFFF sentinel) in allowlist".to_string());
+                }
+            }
+            Ok(())
+        }
+        other => Err(format!("Invalid fsnotify op: {other}")),
+    }
+}
+
+/// Executes a `/proc` fsnotify filter control operation via `HMKPM_MAGIC_FSNOTIFY_CTL`.
+pub fn fsnotify_ctl(mut req: HmkpmFsnotifyCtl) -> Result<HmkpmFsnotifyStatus, String> {
+    validate_fsnotify_req(&req)?;
+
+    let req_ptr = &mut req as *mut HmkpmFsnotifyCtl as *mut u8;
+    // SAFETY: `req` is stack-allocated with `#[repr(C, align(8))]` and exact size `HMKPM_FSNOTIFY_CTL_SIZE` (88 bytes).
+    let ret = unsafe {
+        kpm_syscall(
+            HMKPM_MAGIC_FSNOTIFY_CTL,
+            req_ptr,
+            HMKPM_FSNOTIFY_CTL_SIZE as u64,
+        )
+    };
+    if ret != 0 {
+        return Err(format!(
+            "HMKPM fsnotify_ctl failed: op={} ret={ret} errno={}",
+            req.op,
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    let count = (req.uid_count as usize).min(HMKPM_FSNOTIFY_MAX_UIDS);
+    let uids: Vec<u32> = req.uids[..count]
+        .iter()
+        .copied()
+        .filter(|&uid| uid != HMKPM_FSNOTIFY_INVALID_UID)
+        .collect();
+    let mode = req.mode as u8;
+
+    // Keep cached version telemetry synchronized when fsnotify mode changes.
+    if let Ok(mut guard) = CACHED_VERSION.write()
+        && let Some(ref mut cached) = *guard
+    {
+        cached.fsnotify_mode = mode;
+    }
+
+    Ok(HmkpmFsnotifyStatus {
+        hooked: req.hooked != 0,
+        mode,
+        uids,
+    })
+}
+
+/// Queries live `/proc` fsnotify filter status and caller-UID allowlist.
+pub fn fsnotify_get_status() -> Result<HmkpmFsnotifyStatus, String> {
+    fsnotify_ctl(HmkpmFsnotifyCtl {
+        op: HMKPM_FSNOTIFY_OP_GET_STATUS,
+        ..Default::default()
+    })
+}
+
+/// Updates the active `/proc` fsnotify filter mode (`HMKPM_FSNOTIFY_OFF`, `GLOBAL`, or `CALLER_UIDS`).
+pub fn fsnotify_set_mode(mode: u8) -> Result<HmkpmFsnotifyStatus, String> {
+    fsnotify_ctl(HmkpmFsnotifyCtl {
+        op: HMKPM_FSNOTIFY_OP_SET_MODE,
+        mode: mode as u32,
+        ..Default::default()
+    })
+}
+
+/// Adds a caller UID to the `/proc` fsnotify filter allowlist.
+pub fn fsnotify_add_uid(uid: u32) -> Result<HmkpmFsnotifyStatus, String> {
+    fsnotify_ctl(HmkpmFsnotifyCtl {
+        op: HMKPM_FSNOTIFY_OP_ADD_UID,
+        uid,
+        ..Default::default()
+    })
+}
+
+/// Removes a caller UID from the `/proc` fsnotify filter allowlist.
+pub fn fsnotify_del_uid(uid: u32) -> Result<HmkpmFsnotifyStatus, String> {
+    fsnotify_ctl(HmkpmFsnotifyCtl {
+        op: HMKPM_FSNOTIFY_OP_DEL_UID,
+        uid,
+        ..Default::default()
+    })
+}
+
+/// Clears all entries from the `/proc` fsnotify filter caller-UID allowlist.
+pub fn fsnotify_clear_uids() -> Result<HmkpmFsnotifyStatus, String> {
+    fsnotify_ctl(HmkpmFsnotifyCtl {
+        op: HMKPM_FSNOTIFY_OP_CLEAR_UIDS,
+        ..Default::default()
+    })
+}
+
+/// Atomically replaces the `/proc` fsnotify filter caller-UID allowlist (up to 16 UIDs).
+pub fn fsnotify_set_uids(uids: &[u32]) -> Result<HmkpmFsnotifyStatus, String> {
+    if uids.len() > HMKPM_FSNOTIFY_MAX_UIDS {
+        return Err(format!(
+            "fsnotify UID count {} exceeds max {HMKPM_FSNOTIFY_MAX_UIDS}",
+            uids.len()
+        ));
+    }
+    let mut packed = [HMKPM_FSNOTIFY_INVALID_UID; HMKPM_FSNOTIFY_MAX_UIDS];
+    for (dst, &uid) in packed.iter_mut().zip(uids.iter()) {
+        *dst = uid;
+    }
+    fsnotify_ctl(HmkpmFsnotifyCtl {
+        op: HMKPM_FSNOTIFY_OP_SET_UIDS,
+        uid_count: uids.len() as u32,
+        uids: packed,
+        ..Default::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2100,6 +2498,20 @@ mod tests {
         assert_eq!(std::mem::size_of::<HmkpmRefineHdr>(), 48);
         assert_eq!(std::mem::size_of::<HmkpmEnumHdr>(), 40);
         assert_eq!(std::mem::size_of::<HmkpmRegionEntry>(), 24);
+        assert_eq!(std::mem::size_of::<HmkpmVmaHdr>(), 40);
+        assert_eq!(std::mem::offset_of!(HmkpmVmaHdr, max_entries), 24);
+        assert_eq!(std::mem::offset_of!(HmkpmVmaHdr, entries_found), 28);
+        assert_eq!(std::mem::offset_of!(HmkpmVmaHdr, next_va), 32);
+        assert_eq!(std::mem::size_of::<HmkpmVmaEntry>(), 288);
+        assert_eq!(std::mem::offset_of!(HmkpmVmaEntry, file_offset), 16);
+        assert_eq!(std::mem::offset_of!(HmkpmVmaEntry, flags), 24);
+        assert_eq!(std::mem::offset_of!(HmkpmVmaEntry, name_len), 28);
+        assert_eq!(std::mem::offset_of!(HmkpmVmaEntry, name), 32);
+        assert_eq!(std::mem::size_of::<HmkpmFsnotifyCtl>(), 88);
+        assert_eq!(std::mem::offset_of!(HmkpmFsnotifyCtl, uid_count), 12);
+        assert_eq!(std::mem::offset_of!(HmkpmFsnotifyCtl, hooked), 16);
+        assert_eq!(std::mem::offset_of!(HmkpmFsnotifyCtl, flags), 20);
+        assert_eq!(std::mem::offset_of!(HmkpmFsnotifyCtl, uids), 24);
     }
 
     #[test]
@@ -2107,13 +2519,13 @@ mod tests {
         let info = HmkpmVersionInfo {
             lock_source: HMKPM_LOCK_SRC_BTF,
             sw_pan_mode: HMKPM_SW_PAN_KERNEL_UACCESS,
-            fsnotify_mode: HMKPM_FSNOTIFY_CALLER_PIDS,
+            fsnotify_mode: HMKPM_FSNOTIFY_CALLER_UIDS,
             kver: (6 << 16) | (1 << 8) | 75,
             ..Default::default()
         };
         assert_eq!(info.lock_source_str(), "btf");
         assert_eq!(info.sw_pan_mode_str(), "kernel_uaccess");
-        assert_eq!(info.fsnotify_mode_str(), "pids");
+        assert_eq!(info.fsnotify_mode_str(), "uids");
         assert_eq!(info.kver_string(), "6.1.75");
     }
 
@@ -2133,26 +2545,26 @@ mod tests {
 
         // Reject older or newer version_code even when struct_size matches
         let older_info = HmkpmVersionInfo {
-            version_code: (2 << 16) | (8 << 8),
-            version_major: 2,
-            version_minor: 8,
+            version_code: 3 << 16,
+            version_major: 3,
+            version_minor: 0,
             version_patch: 0,
             ..valid_info
         };
         let err_old = validate_version_info(valid_ret, &older_info).unwrap_err();
-        assert!(err_old.contains("pinned to v3.0.0"));
-        assert!(err_old.contains("v2.8.0"));
+        assert!(err_old.contains("pinned to v3.1.0"));
+        assert!(err_old.contains("v3.0.0"));
 
         let patch_mismatch_info = HmkpmVersionInfo {
-            version_code: (3 << 16) | 1,
+            version_code: (3 << 16) | (1 << 8) | 1,
             version_patch: 1,
             ..valid_info
         };
         assert!(validate_version_info(valid_ret, &patch_mismatch_info).is_err());
 
         let minor_mismatch_info = HmkpmVersionInfo {
-            version_code: (3 << 16) | (1 << 8),
-            version_minor: 1,
+            version_code: (3 << 16) | (2 << 8),
+            version_minor: 2,
             ..valid_info
         };
         assert!(validate_version_info(valid_ret, &minor_mismatch_info).is_err());
@@ -2346,5 +2758,53 @@ mod tests {
         assert!(enum_regions_page(1234, 0, 0, 0, 0).is_err());
         assert!(enum_regions_page(1234, 0x80, 0, 0, 16).is_err());
         assert!(enum_regions_page(1234, 0, 0, 0, HMKPM_MAX_ENUM_REGIONS + 1).is_err());
+    }
+
+    #[test]
+    fn test_v3_1_new_opcodes_validation() {
+        // enum_vmas_page validation
+        assert!(enum_vmas_page(0, 0, 0, 0, 16).is_err());
+        assert!(enum_vmas_page(1234, 0, 0, 0, 0).is_err());
+        assert!(enum_vmas_page(1234, 0x80, 0, 0, 16).is_err());
+        assert!(
+            enum_vmas_page(
+                1234,
+                HMKPM_ENUM_VMA_FLAG_FILE_ONLY | HMKPM_ENUM_VMA_FLAG_ANON_ONLY,
+                0,
+                0,
+                16,
+            )
+            .is_err()
+        );
+        assert!(enum_vmas_page(1234, 0, 0, 0, HMKPM_MAX_ENUM_VMAS + 1).is_err());
+
+        // HmkpmVmaEntry::name_string decoding
+        let mut entry = HmkpmVmaEntry::default();
+        let sample = b"/system/lib64/libc.so";
+        entry.name[..sample.len()].copy_from_slice(sample);
+        entry.name_len = sample.len() as u16;
+        assert_eq!(entry.name_string(), "/system/lib64/libc.so");
+
+        // fsnotify_ctl validation
+        assert!(fsnotify_set_mode(99).is_err());
+        assert!(fsnotify_add_uid(HMKPM_FSNOTIFY_INVALID_UID).is_err());
+        assert!(fsnotify_del_uid(HMKPM_FSNOTIFY_INVALID_UID).is_err());
+        assert!(fsnotify_set_uids(&[0u32; HMKPM_FSNOTIFY_MAX_UIDS + 1]).is_err());
+        assert!(fsnotify_set_uids(&[0, HMKPM_FSNOTIFY_INVALID_UID]).is_err());
+        assert!(
+            fsnotify_ctl(HmkpmFsnotifyCtl {
+                op: 99,
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            fsnotify_ctl(HmkpmFsnotifyCtl {
+                op: HMKPM_FSNOTIFY_OP_GET_STATUS,
+                flags: 1,
+                ..Default::default()
+            })
+            .is_err()
+        );
     }
 }

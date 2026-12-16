@@ -106,6 +106,21 @@ class HMemService : RootService() {
                 }
             }
 
+            override fun nativeGetFsnotifyStatus(): String =
+                safeNativeCall("nativeGetFsnotifyStatus", hmkpmErrorJson("Native library not loaded")) {
+                    NativeBridge.nativeGetFsnotifyStatus()
+                }
+
+            override fun nativeSetFsnotifyMode(mode: Int): String =
+                safeNativeCall("nativeSetFsnotifyMode", hmkpmErrorJson("Native library not loaded")) {
+                    NativeBridge.nativeSetFsnotifyMode(mode)
+                }
+
+            override fun nativeSetFsnotifyUids(uids: IntArray): String =
+                safeNativeCall("nativeSetFsnotifyUids", hmkpmErrorJson("Native library not loaded")) {
+                    NativeBridge.nativeSetFsnotifyUids(uids)
+                }
+
             override fun nativeTranslateV2P(pid: Int, addresses: LongArray): LongArray? =
                 safeNativeCall("nativeTranslateV2P", null) {
                     NativeBridge.nativeTranslateV2P(pid, addresses)

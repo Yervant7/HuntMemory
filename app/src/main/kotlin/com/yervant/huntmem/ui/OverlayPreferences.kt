@@ -34,9 +34,10 @@ object OverlayPreferences {
     val opacity = _opacity.asStateFlow()
 
     init {
-        runCatching {
+        try {
             val prefs = HuntMemApplication.sharedPreferences
             _opacity.value = prefs.getFloat(KEY_OVERLAY_OPACITY, DEFAULT_OVERLAY_OPACITY)
+        } catch (_: Throwable) {
         }
     }
 

@@ -40,6 +40,10 @@ object NativeBridge {
     const val MAP_FLAG_INCLUDE_SWAPPED = 1 shl 2
     const val MAP_FLAGS_DEFAULT = MAP_FLAG_REQUIRE_READ or MAP_FLAG_INCLUDE_SWAPPED
     const val PINNED_HMKPM_VERSION = BuildConfig.HMKPM_VERSION
+    const val FSNOTIFY_MODE_OFF = 0
+    const val FSNOTIFY_MODE_GLOBAL = 1
+    const val FSNOTIFY_MODE_CALLER_UIDS = 2
+    const val FSNOTIFY_MAX_UIDS = 16
     @Volatile
     private var isLibraryLoaded = false
 
@@ -175,6 +179,17 @@ object NativeBridge {
         val supportsEnumRegions: Boolean = false,
         val supportsScanExt: Boolean = false,
         val supportsFsnotifyFilter: Boolean = false,
+        val supportsEnumVmas: Boolean = false,
+        val supportsFsnotifyCtl: Boolean = false,
+        val error: String? = null
+    )
+
+    data class FsnotifyStatus(
+        val available: Boolean,
+        val hooked: Boolean = false,
+        val mode: String = "off",
+        val modeCode: Int = FSNOTIFY_MODE_OFF,
+        val uids: List<Int> = emptyList(),
         val error: String? = null
     )
 
@@ -269,7 +284,9 @@ object NativeBridge {
                         supportsScanRefine = obj.optBoolean("supports_scan_refine", false),
                         supportsEnumRegions = obj.optBoolean("supports_enum_regions", false),
                         supportsScanExt = obj.optBoolean("supports_scan_ext", false),
-                        supportsFsnotifyFilter = obj.optBoolean("supports_fsnotify_filter", false)
+                        supportsFsnotifyFilter = obj.optBoolean("supports_fsnotify_filter", false),
+                        supportsEnumVmas = obj.optBoolean("supports_enum_vmas", false),
+                        supportsFsnotifyCtl = obj.optBoolean("supports_fsnotify_ctl", false)
                     )
                 }
             }
@@ -279,6 +296,79 @@ object NativeBridge {
 
         _hmkpmVersion.value = parsed
         return parsed
+    }
+
+    private fun parseFsnotifyStatusJson(jsonStr: String): FsnotifyStatus {
+        if (jsonStr.isBlank()) {
+            return FsnotifyStatus(available = false, error = "Service disconnected")
+        }
+        return try {
+            val obj = org.json.JSONObject(jsonStr)
+            val available = obj.optBoolean("available", false)
+            if (!available) {
+                FsnotifyStatus(available = false, error = obj.optString("error", "Not available"))
+            } else {
+                val uidsArr = obj.optJSONArray("uids")
+                val uids = buildList {
+                    if (uidsArr != null) {
+                        for (i in 0 until uidsArr.length()) {
+                            add(uidsArr.optInt(i))
+                        }
+                    }
+                }
+                FsnotifyStatus(
+                    available = true,
+                    hooked = obj.optBoolean("hooked", false),
+                    mode = obj.optString("mode", "off"),
+                    modeCode = obj.optInt("mode_code", FSNOTIFY_MODE_OFF),
+                    uids = uids
+                )
+            }
+        } catch (e: Exception) {
+            FsnotifyStatus(available = false, error = e.message)
+        }
+    }
+
+    external fun nativeGetFsnotifyStatus(): String
+    fun getFsnotifyStatus(): FsnotifyStatus {
+        val s = HMemServiceConnection.service ?: return FsnotifyStatus(available = false, error = "Service disconnected")
+        val jsonStr = try {
+            s.nativeGetFsnotifyStatus()
+        } catch (e: Exception) {
+            Log.w(TAG, "nativeGetFsnotifyStatus failed: ${e.message}")
+            ""
+        }
+        return parseFsnotifyStatusJson(jsonStr)
+    }
+
+    external fun nativeSetFsnotifyMode(mode: Int): String
+    fun setFsnotifyMode(mode: Int): FsnotifyStatus {
+        val s = HMemServiceConnection.service ?: return FsnotifyStatus(available = false, error = "Service disconnected")
+        val jsonStr = try {
+            s.nativeSetFsnotifyMode(mode)
+        } catch (e: Exception) {
+            Log.w(TAG, "nativeSetFsnotifyMode failed: ${e.message}")
+            ""
+        }
+        val status = parseFsnotifyStatusJson(jsonStr)
+        if (status.available) {
+            _hmkpmVersion.value?.let { current ->
+                _hmkpmVersion.value = current.copy(fsnotifyMode = status.mode)
+            }
+        }
+        return status
+    }
+
+    external fun nativeSetFsnotifyUids(uids: IntArray): String
+    fun setFsnotifyUids(uids: IntArray): FsnotifyStatus {
+        val s = HMemServiceConnection.service ?: return FsnotifyStatus(available = false, error = "Service disconnected")
+        val jsonStr = try {
+            s.nativeSetFsnotifyUids(uids)
+        } catch (e: Exception) {
+            Log.w(TAG, "nativeSetFsnotifyUids failed: ${e.message}")
+            ""
+        }
+        return parseFsnotifyStatusJson(jsonStr)
     }
 
     /** Translates virtual addresses to physical addresses in batch via kernel page table walk. */

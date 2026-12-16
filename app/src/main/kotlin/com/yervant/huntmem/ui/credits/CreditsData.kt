@@ -68,7 +68,7 @@ object CreditsRepository {
         ),
         DependencyCredit(
             name = "KernelPatch",
-            version = "0.11+",
+            version = "0.13.9+",
             category = DependencyCategory.KERNEL_SYSTEM,
             license = "GPL-2.0-only",
             description = "Universal Android kernel module loading and runtime instrumentation framework for ARM64.",

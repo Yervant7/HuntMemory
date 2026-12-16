@@ -33,6 +33,15 @@ interface IHMemService {
     /** Returns JSON string with HMKPM version, code, and features bitmask. */
     String nativeGetHmkpmVersionInfo();
 
+    /** Returns JSON string with live /proc fsnotify filter status and caller-UID allowlist. */
+    String nativeGetFsnotifyStatus();
+
+    /** Sets /proc fsnotify filter mode (0=off, 1=global, 2=caller_uids) and returns status JSON. */
+    String nativeSetFsnotifyMode(int mode);
+
+    /** Atomically replaces /proc fsnotify caller-UID allowlist (up to 16 UIDs) and returns status JSON. */
+    String nativeSetFsnotifyUids(in int[] uids);
+
     /** Translates virtual addresses to physical addresses in batch via kernel page table walk. */
     long[] nativeTranslateV2P(int pid, in long[] addresses);
 

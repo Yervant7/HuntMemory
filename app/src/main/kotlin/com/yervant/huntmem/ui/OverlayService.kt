@@ -383,7 +383,10 @@ class OverlayService : LifecycleService(), ViewModelStoreOwner, SavedStateRegist
                             iconParams.x = targetX
                             iconParams.y = targetY
                             if (iconView.isAttachedToWindow) {
-                                runCatching { windowManager.updateViewLayout(iconView, iconParams) }
+                                try {
+                                    windowManager.updateViewLayout(iconView, iconParams)
+                                } catch (_: Throwable) {
+                                }
                             }
                         }
                     }
@@ -423,7 +426,10 @@ class OverlayService : LifecycleService(), ViewModelStoreOwner, SavedStateRegist
             iconParams.x = newX
             iconParams.y = newY
             if (iconView.isAttachedToWindow) {
-                runCatching { windowManager.updateViewLayout(iconView, iconParams) }
+                try {
+                    windowManager.updateViewLayout(iconView, iconParams)
+                } catch (_: Throwable) {
+                }
             }
         }
     }
@@ -438,10 +444,16 @@ class OverlayService : LifecycleService(), ViewModelStoreOwner, SavedStateRegist
         updateScreenDimensions()
         clampIconPosition()
         if (::menuView.isInitialized && menuView.isAttachedToWindow) {
-            runCatching { windowManager.updateViewLayout(menuView, menuParams) }
+            try {
+                windowManager.updateViewLayout(menuView, menuParams)
+            } catch (_: Throwable) {
+            }
         }
         if (::canvasView.isInitialized && canvasView.isAttachedToWindow) {
-            runCatching { windowManager.updateViewLayout(canvasView, canvasParams) }
+            try {
+                windowManager.updateViewLayout(canvasView, canvasParams)
+            } catch (_: Throwable) {
+            }
         }
     }
 

@@ -112,7 +112,7 @@ The computational engine is implemented in **Rust (Edition 2024)** and compiled 
   - Implements the `ScriptUiCallback` trait to bridge script execution with Android Compose UI components asynchronously.
 
 - **Memory Map Streaming Parser (`maps.rs`) & Direct MMU V2P Resolver (`v2p.rs`)**:
-  - Parses `/proc/[pid]/maps` using reusable heap buffers and zero-copy string slicing.
+  - Prefers Layer 2 BTF-gated kernel VMA enumeration (`HMKPM_MAGIC_ENUM_VMAS`) for zero-FD region and module-base resolution, falling back to streaming `/proc/[pid]/maps` parsing and Layer 1 hardware page-table region enumeration (`HMKPM_MAGIC_ENUM_REGIONS`).
   - Automatically merges contiguous adjacent regions sharing identical permissions, paths, and continuous file offsets into consolidated entries with `merged_count`.
   - **Zero-FD Kernel V2P Inspector (`v2p.rs`)**: Performs direct MMU page-table walks via HMKPM (`HMKPM_MAGIC_V2P_BATCH`), inspecting hardware `PAGE_FLAG_PRESENT` in 4096-entry batches with zero procfs page-map file descriptors.
 

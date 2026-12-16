@@ -193,7 +193,10 @@ object AddressTableRepository {
         clear()
         if (hadItems) {
             scope.launch(Dispatchers.IO + NonCancellable) {
-                runCatching { MemoryEditor().unfreezeAllGlobal() }
+                try {
+                    MemoryEditor().unfreezeAllGlobal()
+                } catch (_: Throwable) {
+                }
             }
         }
     }

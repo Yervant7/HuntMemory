@@ -61,13 +61,13 @@ HuntMemory/
 
 These constraints are binding even where not explicitly enforced by compiler errors or legacy docs:
 
-1. **HMKPM Lockstep Versioning (`2.8.0+`):**
-   - HuntMemory evolves in **lockstep** with the external `HuntMemory-KPM` repository and always assumes the latest HMKPM release (`2.8.0+`).
-   - Do **not** add or preserve legacy compatibility shims for older `2.x` KPM modules unless explicitly requested.
+1. **HMKPM Lockstep Versioning (`3.1.0`):**
+   - HuntMemory evolves in **lockstep** with the external `HuntMemory-KPM` repository and always pins the latest HMKPM release (`3.1.0`).
+   - Do **not** add or preserve legacy compatibility shims for older KPM modules unless explicitly requested.
    - Any change to `Hmkpm*` C-ABI structs or magic numbers in `app/src/main/hmem/hmem_jni/src/kpm.rs` must stay synchronized with `HuntMemory-KPM`.
 
 2. **HMKPM Lockless Mode (Active Runtime Requirement):**
-   - Lockless Mode is a **live runtime condition** of HMKPM `2.8.0+` on kernels where `mmap_lock` cannot be resolved (`is_lockless != 0`, `HMKPM_FEATURE_LOCKLESS`, `mmap_lock_offset < 0`, or `EOPNOTSUPP`/errno `95` on writes).
+   - Lockless Mode is a **live runtime condition** of HMKPM `3.1.0` on kernels where `mmap_lock` cannot be resolved (`is_lockless != 0`, `HMKPM_FEATURE_LOCKLESS`, `mmap_lock_offset < 0`, or `EOPNOTSUPP`/errno `95` on writes).
    - The app must continue to operate cleanly in **read-only mode** (allowing scans and reads while blocking/signaling writes and freezes in the UI and backend) whenever Lockless Mode is active.
 
 3. **Zero-FD Kernel Channel & SELinux Integrity Invariants:**
@@ -109,16 +109,16 @@ HuntMemory isolates execution across **four privilege domains**:
 
 ### Layer 3: Native Engine (`app/src/main/hmem/hmem_jni`, Rust 2024 `cdylib`)
 - **`lib.rs`:** `JNI_OnLoad` installs the Android Logcat panic hook; exports JNI entry points guarded by `std::panic::catch_unwind`; manages `SESSIONS: OnceLock<Mutex<HashMap<String, ScanSession>>>`.
-- **`kpm.rs`:** HMKPM v2.8.0 syscall client (`SYS_GETRESUID = 148`, `HMKPM_MAGIC = 0x0048_4D4B_504D` .. `+6`), compile-time `size_of`/`align_of` assertions, `AlignedStackBuf` (`<= 256` bytes), `AlignedHeapBuf` (8-byte aligned `Vec<u64>` backing), and static `CACHED_VERSION`.
-- **`v2p.rs`:** Zero-FD MMU page residency inspector (`V2pReader`, 4096-page batches via `HMKPM_MAGIC_V2P_BATCH`) returning contiguous `PAGE_FLAG_PRESENT` `(start, end)` ranges.
-- **`maps.rs`:** Streaming `/proc/<pid>/maps` parser (`parse_maps`), excludes unsafe kernel/device mappings, filters non-resident regions via `V2pReader`, merges contiguous regions (`merged_count`), classifies region tags (`A`, `CA`, `CB`, `CD`, `CH`, `JH`, `S`, `AS`, `NL`, `F`, `CUSTOM`), and resolves module bases (including Android split-APK `!` paths).
+- **`kpm.rs`:** HMKPM v3.1.0 syscall client (`SYS_GETRESUID = 148`, `HMKPM_MAGIC = 0x0048_4D4B_504D` .. `+11`), compile-time `size_of`/`align_of`/`offset_of` assertions across all 17 ABI structs, `AlignedStackBuf` (`<= 256` bytes), `AlignedHeapBuf` (8-byte aligned `Vec<u64>` backing), Layer 2 VMA enumeration (`enum_vmas*`), `/proc` fsnotify runtime control (`fsnotify_*`), and static `CACHED_VERSION`.
+- **`v2p.rs`:** Zero-FD MMU page residency inspector (`V2pReader`, `HMKPM_MAGIC_ENUM_REGIONS` subtree skip + 4096-page `HMKPM_MAGIC_V2P_BATCH` fallback) returning contiguous `PAGE_FLAG_PRESENT` `(start, end)` ranges.
+- **`maps.rs`:** Layered region enumerator preferring BTF-gated Layer 2 `HMKPM_MAGIC_ENUM_VMAS` (zero `/proc/<pid>/maps` FDs), with streaming `/proc/<pid>/maps` parser + `V2pReader` and Layer 1 `HMKPM_MAGIC_ENUM_REGIONS` fallbacks, merging contiguous regions (`merged_count`), classifying region tags (`A`, `CA`, `CB`, `CD`, `CH`, `JH`, `S`, `AS`, `NL`, `F`, `CUSTOM`), and resolving module bases (including Android split-APK `!` paths).
 - **`scanner.rs`:** Multi-threaded (`std::thread::scope`, up to 8 workers) 4 MB chunked scanner with ARM64 NEON intrinsics (`std::arch::aarch64::*`) for `Byte`, `Short`, `Int`, `Long`, `Float`, `Double` (scalar `Float16`), NEON XOR-pair `Obscured*` (`vld2q_*` + `veorq_*`), 12B/16B `BigDouble`, homogeneous/heterogeneous `Group` scans, relative/unknown filters, and optional in-kernel scan (`ScanEngineMode`: `RustNeon = 0`, `Kernel = 1`, `Auto = 2`) via `kpm::scan_kernel`.
 - **`editor.rs`:** V2P-verified writes (`write_raw_bytes`, `write_value`, `write_obscured`, `write_big_double`, `batch_write`, `batch_write_binary`), multi-level 64-bit pointer chain resolver (`resolve_pointer_chain`), static XOR read/write, and `FreezeEngine` (dedicated `"hmem-freeze"` worker thread using `Arc<(Mutex<FreezeState>, Condvar)>`, waking every `100ms` to dispatch per-PID `kpm::write_batch`).
 - **`script.rs`:** Sandboxed Lua 5.4 runtime (`mlua`), cooperative interruption via `SCRIPT_CANCELLED` atomic + instruction/line hook, exposing `hmem.*`, `canvas.*`, and 2D Canvas compatibility shims (`getWH`, `newPaint`, `newView`), plus binary Canvas packet encoding.
 - **`types.rs` / `logger.rs`:** Core value/session types, IEEE 754 `f16` conversion, little-endian binary IPC encoders (`encode_regions_binary`, `encode_matches_page_binary`), and `__android_log_write` logging.
 
 ### Layer 4: Kernel Space (External `HMKPM` Module)
-- Dispatches `SYS_GETRESUID` (`148`) requests on `aarch64` to perform direct `task->mm->pgd` MMU page-table walks for `PROBE`, `READ`, `WRITE`, `READ_BATCH`, `WRITE_BATCH`, `V2P_BATCH`, and `SCAN_KERNEL`.
+- Dispatches `SYS_GETRESUID` (`148`) requests on `aarch64` to perform direct `task->mm->pgd` MMU page-table walks for `PROBE`, `READ`, `WRITE`, `READ_BATCH`, `WRITE_BATCH`, `V2P_BATCH`, `SCAN_KERNEL`, `READ_CHAIN`, `SCAN_REFINE`, `ENUM_REGIONS`, `ENUM_VMAS`, and `FSNOTIFY_CTL`.
 
 ---
 

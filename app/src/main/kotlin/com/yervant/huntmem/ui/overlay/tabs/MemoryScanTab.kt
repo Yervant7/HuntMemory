@@ -200,7 +200,10 @@ object MemoryScanRepository {
         if (sessionIds.isNotEmpty()) {
             scope.launch(Dispatchers.IO + NonCancellable) {
                 for (sid in sessionIds) {
-                    runCatching { NativeBridge.clearSession(sid) }
+                    try {
+                        NativeBridge.clearSession(sid)
+                    } catch (_: Throwable) {
+                    }
                 }
             }
         }

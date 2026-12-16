@@ -1,6 +1,6 @@
-# HMKPM Kernel Protocol Specification (v3.0.0)
+# HMKPM Kernel Protocol Specification (v3.1.0)
 
-**HMKPM (HuntMemory KernelPatch Module)** is a kernel-space extension for the **KernelPatch** framework on **ARM64 Android**. It provides direct virtual memory I/O, page-table inspection, hardware region enumeration, batched pointer-chain resolution, and in-kernel memory scanning by walking the target task's MMU page tables (`task->mm->pgd`) directly.
+**HMKPM (HuntMemory KernelPatch Module)** is a kernel-space extension for the **KernelPatch** framework on **ARM64 Android**. It provides direct virtual memory I/O, page-table inspection, hardware region enumeration, optional BTF-gated VMA enumeration, batched pointer-chain resolution, `/proc` fsnotify filter control, and in-kernel memory scanning by walking the target task's MMU page tables (`task->mm->pgd`) directly.
 
 ---
 
@@ -27,7 +27,9 @@ Commands are dispatched using 64-bit magic identifiers (caller must run as `UID 
 | `HMKPM_MAGIC_SCAN_KERNEL` | `0x0048_4D4B_5053` | In-Kernel Direct MMU Memory Scan (with values & resume cursor) |
 | `HMKPM_MAGIC_READ_CHAIN` | `0x0048_4D4B_5054` | Batched In-Kernel Pointer-Chain Resolution & Terminal Read |
 | `HMKPM_MAGIC_SCAN_REFINE` | `0x0048_4D4B_5055` | In-Kernel Candidate Refinement & Compaction |
-| `HMKPM_MAGIC_ENUM_REGIONS` | `0x0048_4D4B_5056` | Hardware Page-Table Mapped-Region Enumeration |
+| `HMKPM_MAGIC_ENUM_REGIONS` | `0x0048_4D4B_5056` | Hardware Page-Table Mapped-Region Enumeration (Layer 1) |
+| `HMKPM_MAGIC_ENUM_VMAS` | `0x0048_4D4B_5057` | Optional BTF-Gated VMA / Maple Tree Enumeration with Names (Layer 2) |
+| `HMKPM_MAGIC_FSNOTIFY_CTL` | `0x0048_4D4B_5058` | `/proc` fsnotify Filter Mode & Caller-UID Allowlist Control |
 
 ---
 
@@ -44,7 +46,7 @@ pub struct HmkpmVersionInfo {
     pub struct_size: u32,       // Offset 0x08: sizeof == 80
     pub version_code: u32,      // Offset 0x0C: (major << 16) | (minor << 8) | patch
     pub version_major: u16,     // Offset 0x10: Major version (3)
-    pub version_minor: u16,     // Offset 0x12: Minor version (0)
+    pub version_minor: u16,     // Offset 0x12: Minor version (1)
     pub version_patch: u16,     // Offset 0x14: Patch version (0)
     pub is_lockless: u8,        // Offset 0x16: 1 if running in lockless read-only mode
     pub lock_source: u8,        // Offset 0x17: 0=lockless, 1=btf, 2=gki_validated, 3=disasm_legacy
@@ -54,10 +56,10 @@ pub struct HmkpmVersionInfo {
     pub va_bits: u8,            // Offset 0x24: TTBR0 user VA width (36..48)
     pub tbi0: u8,               // Offset 0x25: 1 if TCR_EL1.TBI0 is active
     pub sw_pan_mode: u8,        // Offset 0x26: 0=off, 1=kernel_uaccess, 2=manual_ttbr0
-    pub fsnotify_mode: u8,      // Offset 0x27: 0=off, 1=global, 2=caller_pids
-    pub features: u64,          // Offset 0x28: Active HMKPM_FEATURE_* bitmask (bits 0..11)
+    pub fsnotify_mode: u8,      // Offset 0x27: 0=off, 1=global, 2=caller_uids
+    pub features: u64,          // Offset 0x28: Active HMKPM_FEATURE_* bitmask (bits 0..13)
     pub reserved: [u64; 2],     // Offset 0x30: Reserved (zeroed)
-    pub version_str: [u8; 16],  // Offset 0x40: NUL-terminated version string ("3.0.0")
+    pub version_str: [u8; 16],  // Offset 0x40: NUL-terminated version string ("3.1.0")
 }
 ```
 
@@ -153,6 +155,20 @@ Contiguous buffer layout:
 
 Walks the hardware page tables with O(1) empty-subtree skipping and returns coalesced mapped ranges with `READ`, `WRITE`, `EXEC`, and `HAS_BLOCK` flags plus a `next_va` pagination cursor.
 
+### 9. Named VMA Enumeration — Layer 2 (`HmkpmVmaHdr` 40B / `HmkpmVmaEntry` 288B)
+
+Contiguous buffer layout:
+`[ HmkpmVmaHdr (40B) | HmkpmVmaEntry[max_entries] ]`
+
+Optional BTF-gated VMA / Maple Tree enumeration (disabled in lockless mode) using `find_vma()` and `d_path()`. Returns exact VMA bounds, file offset (`vm_pgoff << page_shift`), permission/classification flags (`READ`, `WRITE`, `EXEC`, `SHARED`, `FILE_BACKED`, `ANON_NAMED`, `SPECIAL`, `NAME_TRUNCATED`), and resolved path or `[heap]`/`[stack]`/`[anon:<name>]` label with `next_va` cursor pagination.
+
+### 10. `/proc` fsnotify Filter Control (`HmkpmFsnotifyCtl` 88B)
+
+Contiguous buffer layout:
+`[ HmkpmFsnotifyCtl (88B) ]`
+
+Supports `GET_STATUS`, `SET_MODE` (`off`, `global`, `caller_uids`), `ADD_UID`, `DEL_UID`, `CLEAR_UIDS`, and atomic `SET_UIDS` for up to 16 caller UIDs (`0xFFFF_FFFF` sentinel).
+
 ---
 
 ## 3. Protocol Limits
@@ -170,6 +186,8 @@ Walks the hardware page tables with O(1) empty-subtree skipping and returns coal
 | `HMKPM_MAX_CHAIN_COUNT` / `DEPTH` | 1,024 / 32 | Maximum chains per call and hops per chain |
 | `HMKPM_MAX_REFINE_COUNT` | 1,048,576 | Maximum candidate items per `SCAN_REFINE` call |
 | `HMKPM_MAX_ENUM_REGIONS` | 16,384 | Maximum entries per `ENUM_REGIONS` page |
+| `HMKPM_MAX_ENUM_VMAS` / `NAME_MAX` | 8,192 / 256 | Maximum entries per `ENUM_VMAS` page and NUL-terminated name capacity |
+| `HMKPM_FSNOTIFY_MAX_UIDS` | 16 | Maximum caller UIDs in the `/proc` fsnotify allowlist |
 
 ---
 

@@ -112,18 +112,160 @@ pub fn enum_regions_to_memory_regions(
     }
 }
 
-/// Configurable streaming parser for `/proc/<pid>/maps`.
-/// Implemented with minimal heap allocations per line and resilient lossy UTF-8 decoding.
-/// Falls back to `HMKPM_MAGIC_ENUM_REGIONS` when `/proc/<pid>/maps` is inaccessible.
+/// Converts Layer 2 named VMA entries returned by `HMKPM_MAGIC_ENUM_VMAS`
+/// into `MemoryRegion` descriptors honoring `MapsOptions` and optional V2P filtering.
+pub fn enum_vmas_to_memory_regions(
+    entries: &[crate::kpm::HmkpmVmaEntry],
+    opts: &MapsOptions,
+    mut v2p_scanner: Option<&mut V2pReader>,
+) -> Vec<MemoryRegion> {
+    let mut regions = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let start = entry.start_va;
+        let end = entry.end_va;
+        if end <= start {
+            continue;
+        }
+
+        let has_read = (entry.flags & crate::kpm::HMKPM_VMA_FLAG_READ) != 0;
+        let has_write = (entry.flags & crate::kpm::HMKPM_VMA_FLAG_WRITE) != 0;
+        let has_exec = (entry.flags & crate::kpm::HMKPM_VMA_FLAG_EXEC) != 0;
+        let is_shared = (entry.flags & crate::kpm::HMKPM_VMA_FLAG_SHARED) != 0;
+
+        if opts.require_read && !has_read {
+            continue;
+        }
+        if opts.require_write && !has_write {
+            continue;
+        }
+
+        let size = end - start;
+        if opts.min_size > 0 && size < opts.min_size {
+            continue;
+        }
+
+        let raw_name = entry.name_string();
+        let path = normalize_path(&raw_name);
+        if is_excluded_region(&path) {
+            continue;
+        }
+
+        let is_file = is_file_backed(&path);
+        let is_swappable = region_supports_swap(&path);
+        if !is_file {
+            let can_be_swapped = opts.include_swapped && is_swappable;
+            if !can_be_swapped
+                && let Some(scan) = v2p_scanner.as_deref_mut()
+                && let Ok(false) = scan.has_candidate_pages(start, end, PAGE_FLAG_PRESENT)
+            {
+                continue;
+            }
+        }
+
+        let mut perms = [b'-'; 4];
+        if has_read {
+            perms[0] = b'r';
+        }
+        if has_write {
+            perms[1] = b'w';
+        }
+        if has_exec {
+            perms[2] = b'x';
+        }
+        perms[3] = if is_shared { b's' } else { b'p' };
+
+        regions.push(MemoryRegion {
+            start,
+            end,
+            permissions: String::from_utf8_lossy(&perms).into_owned(),
+            offset: entry.file_offset,
+            path,
+            merged_count: 1,
+        });
+    }
+
+    if opts.merge_adjacent {
+        merge_adjacent_regions(regions)
+    } else {
+        regions
+    }
+}
+
+/// Resolves a module base address from Layer 2 `HmkpmVmaEntry` records.
+pub fn find_module_base_in_vmas(
+    entries: &[crate::kpm::HmkpmVmaEntry],
+    module_name: &str,
+) -> Option<u64> {
+    let module_name = module_name.trim();
+    if module_name.is_empty() {
+        return None;
+    }
+
+    let mut fallback_base: Option<u64> = None;
+    for entry in entries {
+        if entry.end_va <= entry.start_va {
+            continue;
+        }
+        let raw_path = entry.name_string();
+        if path_matches_module(&raw_path, module_name) {
+            let calculated_base = entry.start_va.saturating_sub(entry.file_offset);
+            if entry.file_offset == 0 {
+                return Some(entry.start_va);
+            } else if fallback_base.is_none() {
+                fallback_base = Some(calculated_base);
+            }
+        }
+    }
+
+    fallback_base
+}
+
+/// Enumerates target process memory regions with layered kernel resolution:
+/// 1. Prefers Layer 2 BTF-gated `HMKPM_MAGIC_ENUM_VMAS` (zero `/proc/<pid>/maps` FDs)
+///    when named anonymous mappings are populated.
+/// 2. Streams `/proc/<pid>/maps` with minimal heap allocations and V2P residency checks.
+/// 3. Falls back to Layer 2 VMAs (if already fetched) or Layer 1 `HMKPM_MAGIC_ENUM_REGIONS`
+///    when `/proc/<pid>/maps` is inaccessible.
 pub fn parse_maps(pid: u32, opts: &MapsOptions) -> Result<Vec<MemoryRegion>, String> {
     if pid == 0 {
         return Err("PID cannot be 0".to_string());
+    }
+
+    let mut fallback_vmas: Option<Vec<crate::kpm::HmkpmVmaEntry>> = None;
+    if crate::kpm::is_feature_supported(crate::kpm::HMKPM_FEATURE_ENUM_VMAS) {
+        let vma_flags = if opts.require_write {
+            crate::kpm::HMKPM_ENUM_VMA_FLAG_WRITABLE_ONLY
+        } else {
+            0
+        };
+        if let Ok(entries) = crate::kpm::enum_vmas(pid, vma_flags, 0, 0) {
+            let has_anon_named = entries
+                .iter()
+                .any(|e| (e.flags & crate::kpm::HMKPM_VMA_FLAG_ANON_NAMED) != 0);
+            if has_anon_named {
+                let mut v2p_scanner = V2pReader::new(pid).ok();
+                return Ok(enum_vmas_to_memory_regions(
+                    &entries,
+                    opts,
+                    v2p_scanner.as_mut(),
+                ));
+            }
+            fallback_vmas = Some(entries);
+        }
     }
 
     let maps_path = format!("/proc/{pid}/maps");
     let file = match File::open(&maps_path) {
         Ok(f) => f,
         Err(open_err) => {
+            if let Some(entries) = fallback_vmas {
+                let mut v2p_scanner = V2pReader::new(pid).ok();
+                return Ok(enum_vmas_to_memory_regions(
+                    &entries,
+                    opts,
+                    v2p_scanner.as_mut(),
+                ));
+            }
             if crate::kpm::is_feature_supported(crate::kpm::HMKPM_FEATURE_ENUM_REGIONS) {
                 let enum_flags = if opts.require_write {
                     crate::kpm::HMKPM_ENUM_FLAG_WRITABLE_ONLY
@@ -454,7 +596,8 @@ pub fn get_module_base(pid: u32, module_name: &str) -> Result<u64, String> {
     Ok(get_module_base_opt(pid, module_name)?.unwrap_or(0))
 }
 
-/// Searches for a module base address in streaming mode from `/proc/<pid>/maps`.
+/// Searches for a module base address via Layer 2 `HMKPM_MAGIC_ENUM_VMAS` (`FILE_ONLY`)
+/// when available, falling back to streaming `/proc/<pid>/maps`.
 pub fn get_module_base_opt(pid: u32, module_name: &str) -> Result<Option<u64>, String> {
     if pid == 0 {
         return Err("PID cannot be 0".to_string());
@@ -463,6 +606,13 @@ pub fn get_module_base_opt(pid: u32, module_name: &str) -> Result<Option<u64>, S
     let module_name = module_name.trim();
     if module_name.is_empty() {
         return Ok(None);
+    }
+
+    if crate::kpm::is_feature_supported(crate::kpm::HMKPM_FEATURE_ENUM_VMAS)
+        && let Ok(entries) =
+            crate::kpm::enum_vmas(pid, crate::kpm::HMKPM_ENUM_VMA_FLAG_FILE_ONLY, 0, 0)
+    {
+        return Ok(find_module_base_in_vmas(&entries, module_name));
     }
 
     let maps_path = format!("/proc/{pid}/maps");
@@ -942,5 +1092,85 @@ mod tests {
         assert_eq!(writable.len(), 1);
         assert_eq!(writable[0].start, 0x1000);
         assert_eq!(writable[0].end, 0x3000);
+    }
+
+    fn mk_vma(
+        start_va: u64,
+        end_va: u64,
+        file_offset: u64,
+        flags: u32,
+        name: &str,
+    ) -> crate::kpm::HmkpmVmaEntry {
+        let mut entry = crate::kpm::HmkpmVmaEntry {
+            start_va,
+            end_va,
+            file_offset,
+            flags,
+            ..Default::default()
+        };
+        let bytes = name.as_bytes();
+        let len = bytes.len().min(crate::kpm::HMKPM_VMA_NAME_MAX - 1);
+        entry.name[..len].copy_from_slice(&bytes[..len]);
+        entry.name_len = len as u16;
+        entry
+    }
+
+    #[test]
+    fn test_enum_vmas_to_memory_regions_and_module_base() {
+        let entries = vec![
+            mk_vma(
+                0x7000_0000,
+                0x7000_4000,
+                0,
+                crate::kpm::HMKPM_VMA_FLAG_READ | crate::kpm::HMKPM_VMA_FLAG_FILE_BACKED,
+                "/data/app/libnative.so",
+            ),
+            mk_vma(
+                0x7000_4000,
+                0x7000_8000,
+                0x4000,
+                crate::kpm::HMKPM_VMA_FLAG_READ
+                    | crate::kpm::HMKPM_VMA_FLAG_EXEC
+                    | crate::kpm::HMKPM_VMA_FLAG_FILE_BACKED,
+                "/data/app/libnative.so",
+            ),
+            mk_vma(
+                0x7100_0000,
+                0x7101_0000,
+                0,
+                crate::kpm::HMKPM_VMA_FLAG_READ
+                    | crate::kpm::HMKPM_VMA_FLAG_WRITE
+                    | crate::kpm::HMKPM_VMA_FLAG_SHARED
+                    | crate::kpm::HMKPM_VMA_FLAG_ANON_NAMED,
+                "[anon:scudo:primary]",
+            ),
+            mk_vma(
+                0x7200_0000,
+                0x7200_1000,
+                0,
+                crate::kpm::HMKPM_VMA_FLAG_READ | crate::kpm::HMKPM_VMA_FLAG_SPECIAL,
+                "[vdso]",
+            ),
+        ];
+
+        let all = enum_vmas_to_memory_regions(&entries, &MapsOptions::default(), None);
+        // [vdso] is excluded
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].permissions, "r--p");
+        assert_eq!(all[0].path, "/data/app/libnative.so");
+        assert_eq!(all[1].permissions, "r-xp");
+        assert_eq!(all[1].offset, 0x4000);
+        assert_eq!(all[2].permissions, "rw-s");
+        assert_eq!(all[2].path, "[anon:scudo:primary]");
+
+        assert_eq!(
+            find_module_base_in_vmas(&entries, "libnative.so"),
+            Some(0x7000_0000)
+        );
+        assert_eq!(
+            find_module_base_in_vmas(&entries[1..], "libnative"),
+            Some(0x7000_0000)
+        );
+        assert_eq!(find_module_base_in_vmas(&entries, "missing.so"), None);
     }
 }

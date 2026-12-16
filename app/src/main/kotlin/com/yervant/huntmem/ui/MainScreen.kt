@@ -22,6 +22,7 @@ package com.yervant.huntmem.ui
 
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.os.Process
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.LocalActivity
@@ -45,6 +46,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -118,8 +120,8 @@ import com.yervant.huntmem.R
 import com.yervant.huntmem.backend.AttachedProcessRepository
 import com.yervant.huntmem.backend.HMemServiceConnection
 import com.yervant.huntmem.backend.KpmAssetExporter
+import com.yervant.huntmem.backend.NativeBridge
 import com.yervant.huntmem.backend.NativeBridge.getHmkpmVersionInfo
-import com.yervant.huntmem.backend.NativeBridge.isHmkpmAvailable
 import com.yervant.huntmem.ui.compat.OemCompatibilityHelper
 import com.yervant.huntmem.ui.theme.ComponentStyles
 import com.yervant.huntmem.ui.theme.ErrorRose
@@ -832,6 +834,9 @@ fun MainScreen(
     if (showHmkpmInfoDialog && hmkpmVersion != null) {
         HmkpmInfoDialog(
             versionInfo = hmkpmVersion!!,
+            onFsnotifyModeChanged = { newMode ->
+                hmkpmVersion = hmkpmVersion?.copy(fsnotifyMode = newMode)
+            },
             onExportKpm = launchKpmExport,
             onDismiss = { showHmkpmInfoDialog = false }
         )
@@ -984,13 +989,51 @@ private fun CompactStatusCard(
 
 @Composable
 fun HmkpmInfoDialog(
-    versionInfo: com.yervant.huntmem.backend.NativeBridge.HmkpmVersion,
+    versionInfo: NativeBridge.HmkpmVersion,
+    onFsnotifyModeChanged: (String) -> Unit = {},
     onExportKpm: (() -> Unit)? = null,
     onDismiss: () -> Unit
 ) {
     val isLockless = versionInfo.isLockless || !versionInfo.supportsWrite
     val modeColor = if (isLockless) TertiaryAmber else SuccessEmerald
     val modeBg = if (isLockless) TertiaryAmber.copy(alpha = 0.12f) else SuccessEmerald.copy(alpha = 0.12f)
+    val coroutineScope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val appUid = remember { Process.myUid() }
+    var fsnotifyStatus by remember { mutableStateOf<NativeBridge.FsnotifyStatus?>(null) }
+    var isUpdatingFsnotify by remember { mutableStateOf(false) }
+    var showFsnotifyAppPicker by remember { mutableStateOf(false) }
+    var uidLabels by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
+    val currentAllowedUids = fsnotifyStatus?.takeIf { it.available }?.uids.orEmpty()
+
+    LaunchedEffect(versionInfo.supportsFsnotifyCtl) {
+        if (versionInfo.supportsFsnotifyCtl) {
+            val status = withContext(Dispatchers.IO) {
+                NativeBridge.getFsnotifyStatus()
+            }
+            fsnotifyStatus = status
+            if (status.available) {
+                onFsnotifyModeChanged(status.mode)
+            }
+        }
+    }
+
+    LaunchedEffect(currentAllowedUids) {
+        uidLabels = resolveUidLabels(context.packageManager, currentAllowedUids)
+    }
+
+    val applyFsnotifyUids: (List<Int>) -> Unit = { nextUids ->
+        if (!isUpdatingFsnotify) {
+            isUpdatingFsnotify = true
+            coroutineScope.launch {
+                val updated = withContext(Dispatchers.IO) {
+                    NativeBridge.setFsnotifyUids(nextUids.toIntArray())
+                }
+                fsnotifyStatus = updated
+                isUpdatingFsnotify = false
+            }
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1152,8 +1195,17 @@ fun HmkpmInfoDialog(
                             enabled = versionInfo.supportsEnumRegions
                         )
                         FeatureRow(
+                            label = stringResource(id = R.string.hmkpm_dialog_feature_enum_vmas),
+                            enabled = versionInfo.supportsEnumVmas,
+                            disabledReason = if (isLockless) stringResource(id = R.string.main_screen_hmkpm_lockless_tag) else null
+                        )
+                        FeatureRow(
                             label = stringResource(id = R.string.hmkpm_dialog_feature_fsnotify),
                             enabled = versionInfo.supportsFsnotifyFilter
+                        )
+                        FeatureRow(
+                            label = stringResource(id = R.string.hmkpm_dialog_feature_fsnotify_ctl),
+                            enabled = versionInfo.supportsFsnotifyCtl
                         )
                         FeatureRow(
                             label = stringResource(id = R.string.hmkpm_dialog_feature_write),
@@ -1197,8 +1249,265 @@ fun HmkpmInfoDialog(
                         )
                         TelemetryRow(
                             label = stringResource(id = R.string.hmkpm_dialog_fsnotify_mode),
-                            value = versionInfo.fsnotifyMode
+                            value = fsnotifyStatus?.takeIf { it.available }?.mode ?: versionInfo.fsnotifyMode
                         )
+                    }
+                }
+
+                if (versionInfo.supportsFsnotifyCtl) {
+                    val activeStatus = fsnotifyStatus
+                    val activeModeCode = activeStatus?.takeIf { it.available }?.modeCode ?: when (versionInfo.fsnotifyMode) {
+                        "global" -> NativeBridge.FSNOTIFY_MODE_GLOBAL
+                        "uids" -> NativeBridge.FSNOTIFY_MODE_CALLER_UIDS
+                        else -> NativeBridge.FSNOTIFY_MODE_OFF
+                    }
+                    val activeUids = activeStatus?.takeIf { it.available }?.uids.orEmpty()
+
+                    Text(
+                        text = stringResource(id = R.string.hmkpm_dialog_fsnotify_ctl_title),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.25f),
+                        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                val modes = listOf(
+                                    NativeBridge.FSNOTIFY_MODE_OFF to stringResource(id = R.string.hmkpm_dialog_fsnotify_mode_off),
+                                    NativeBridge.FSNOTIFY_MODE_CALLER_UIDS to stringResource(id = R.string.hmkpm_dialog_fsnotify_mode_uids),
+                                    NativeBridge.FSNOTIFY_MODE_GLOBAL to stringResource(id = R.string.hmkpm_dialog_fsnotify_mode_global)
+                                )
+                                modes.forEach { (code, label) ->
+                                    val selected = activeModeCode == code
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = if (selected) {
+                                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+                                        } else {
+                                            MaterialTheme.colorScheme.surface.copy(alpha = 0.5f)
+                                        },
+                                        border = BorderStroke(
+                                            if (selected) 1.dp else 0.5.dp,
+                                            if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(28.dp)
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .clickable(enabled = !isUpdatingFsnotify) {
+                                                if (selected) return@clickable
+                                                isUpdatingFsnotify = true
+                                                coroutineScope.launch {
+                                                    val updated = withContext(Dispatchers.IO) {
+                                                        NativeBridge.setFsnotifyMode(code)
+                                                    }
+                                                    fsnotifyStatus = updated
+                                                    if (updated.available) {
+                                                        onFsnotifyModeChanged(updated.mode)
+                                                    }
+                                                    isUpdatingFsnotify = false
+                                                }
+                                            }
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Text(
+                                                text = label,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                fontSize = 10.sp,
+                                                color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (activeModeCode == NativeBridge.FSNOTIFY_MODE_CALLER_UIDS) {
+                                val toggleUid: (Int) -> Unit = { targetUid ->
+                                    val nextUids = if (targetUid in activeUids) {
+                                        activeUids.filter { it != targetUid }
+                                    } else if (activeUids.size < NativeBridge.FSNOTIFY_MAX_UIDS) {
+                                        activeUids + targetUid
+                                    } else {
+                                        activeUids
+                                    }
+                                    applyFsnotifyUids(nextUids)
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        text = stringResource(
+                                            id = R.string.hmkpm_dialog_fsnotify_uids_label,
+                                            activeUids.size,
+                                            NativeBridge.FSNOTIFY_MAX_UIDS
+                                        ),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontSize = 10.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    if (activeUids.isNotEmpty()) {
+                                        Text(
+                                            text = stringResource(id = R.string.hmkpm_dialog_fsnotify_clear),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 10.sp,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.clickable(enabled = !isUpdatingFsnotify) {
+                                                applyFsnotifyUids(emptyList())
+                                            }
+                                        )
+                                    }
+                                }
+
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                                    border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(30.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable(enabled = !isUpdatingFsnotify) {
+                                            showFsnotifyAppPicker = true
+                                        }
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(horizontal = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.Center
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Apps,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Text(
+                                            text = stringResource(id = R.string.hmkpm_dialog_fsnotify_select_apps),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 10.5.sp,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.padding(start = 5.dp)
+                                        )
+                                    }
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    val rootIncluded = 0 in activeUids
+                                    val appIncluded = appUid in activeUids
+                                    FsnotifyUidChip(
+                                        label = stringResource(id = R.string.hmkpm_dialog_fsnotify_uid_root),
+                                        selected = rootIncluded,
+                                        enabled = !isUpdatingFsnotify,
+                                        onClick = { toggleUid(0) },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (appUid != 0) {
+                                        FsnotifyUidChip(
+                                            label = stringResource(id = R.string.hmkpm_dialog_fsnotify_uid_app, appUid),
+                                            selected = appIncluded,
+                                            enabled = !isUpdatingFsnotify,
+                                            onClick = { toggleUid(appUid) },
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                }
+
+                                if (activeUids.isEmpty()) {
+                                    Text(
+                                        text = stringResource(id = R.string.hmkpm_dialog_fsnotify_uids_empty),
+                                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                        fontSize = 10.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                } else {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        activeUids.forEach { uid ->
+                                            val displayName = when {
+                                                uid == 0 -> stringResource(id = R.string.hmkpm_dialog_fsnotify_uid_root)
+                                                else -> uidLabels[uid]?.let { "$it ($uid)" } ?: "UID $uid"
+                                            }
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.6f),
+                                                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.SpaceBetween
+                                                ) {
+                                                    Text(
+                                                        text = displayName,
+                                                        style = MaterialTheme.typography.bodySmall.copy(
+                                                            fontFamily = FontFamily.Monospace,
+                                                            fontWeight = FontWeight.Medium
+                                                        ),
+                                                        fontSize = 10.sp,
+                                                        color = MaterialTheme.colorScheme.onSurface,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                    Icon(
+                                                        imageVector = Icons.Default.Close,
+                                                        contentDescription = stringResource(id = R.string.hmkpm_fsnotify_remove_uid_cd),
+                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        modifier = Modifier
+                                                            .padding(start = 6.dp)
+                                                            .size(14.dp)
+                                                            .clickable(enabled = !isUpdatingFsnotify) {
+                                                                toggleUid(uid)
+                                                            }
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            val ctlErr = activeStatus?.takeIf { !it.available }?.error
+                            if (!ctlErr.isNullOrBlank()) {
+                                Text(
+                                    text = ctlErr,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontSize = 10.sp,
+                                    color = ErrorRose
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -1234,6 +1543,17 @@ fun HmkpmInfoDialog(
             }
         } else null
     )
+
+    if (showFsnotifyAppPicker) {
+        FsnotifyAppPickerDialog(
+            initialSelectedUids = currentAllowedUids,
+            onApply = { selectedUids ->
+                showFsnotifyAppPicker = false
+                applyFsnotifyUids(selectedUids)
+            },
+            onDismiss = { showFsnotifyAppPicker = false }
+        )
+    }
 }
 
 @Composable
@@ -1387,6 +1707,55 @@ private fun FeatureRow(
             fontSize = 10.sp,
             color = if (enabled) SuccessEmerald else TertiaryAmber
         )
+    }
+}
+
+@Composable
+private fun FsnotifyUidChip(
+    label: String,
+    selected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = if (selected) SuccessEmerald.copy(alpha = 0.16f) else MaterialTheme.colorScheme.surface.copy(alpha = 0.5f),
+        border = BorderStroke(
+            if (selected) 1.dp else 0.5.dp,
+            if (selected) SuccessEmerald.copy(alpha = 0.7f) else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
+        ),
+        modifier = modifier
+            .height(26.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            if (selected) {
+                Icon(
+                    imageVector = Icons.Default.Check,
+                    contentDescription = null,
+                    tint = SuccessEmerald,
+                    modifier = Modifier.size(11.dp)
+                )
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                fontSize = 9.5.sp,
+                color = if (selected) SuccessEmerald else MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = if (selected) Modifier.padding(start = 3.dp) else Modifier
+            )
+        }
     }
 }
 

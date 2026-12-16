@@ -2920,7 +2920,170 @@ fn setup_environment(
         )?,
     )?;
 
-    // HMKPM v3.0.0 Runtime Telemetry & Feature Discovery
+    // Layer 2 BTF-Gated Named VMA Enumeration (HMKPM v3.1.0 ENUM_VMAS)
+    let p_vmas = target_pid.clone();
+    hmem.set(
+        "enum_vmas",
+        lua.create_function(
+            move |lua_ctx,
+                  (writable_only, exec_only, file_only, anon_only): (
+                Option<bool>,
+                Option<bool>,
+                Option<bool>,
+                Option<bool>,
+            )| {
+                let pid = *p_vmas.lock().unwrap_or_else(|e| e.into_inner());
+                let mut flags = 0u32;
+                if writable_only.unwrap_or(false) {
+                    flags |= kpm::HMKPM_ENUM_VMA_FLAG_WRITABLE_ONLY;
+                }
+                if exec_only.unwrap_or(false) {
+                    flags |= kpm::HMKPM_ENUM_VMA_FLAG_EXEC_ONLY;
+                }
+                if file_only.unwrap_or(false) {
+                    flags |= kpm::HMKPM_ENUM_VMA_FLAG_FILE_ONLY;
+                }
+                if anon_only.unwrap_or(false) {
+                    flags |= kpm::HMKPM_ENUM_VMA_FLAG_ANON_ONLY;
+                }
+                let entries = kpm::enum_vmas(pid, flags, 0, 0).map_err(mlua::Error::runtime)?;
+                let out = lua_ctx.create_table()?;
+                for (idx, e) in entries.iter().enumerate() {
+                    let t = lua_ctx.create_table()?;
+                    let r = (e.flags & kpm::HMKPM_VMA_FLAG_READ) != 0;
+                    let w = (e.flags & kpm::HMKPM_VMA_FLAG_WRITE) != 0;
+                    let x = (e.flags & kpm::HMKPM_VMA_FLAG_EXEC) != 0;
+                    let s = (e.flags & kpm::HMKPM_VMA_FLAG_SHARED) != 0;
+                    let perms = format!(
+                        "{}{}{}{}",
+                        if r { 'r' } else { '-' },
+                        if w { 'w' } else { '-' },
+                        if x { 'x' } else { '-' },
+                        if s { 's' } else { 'p' }
+                    );
+                    t.set("start", e.start_va)?;
+                    t.set("end", e.end_va)?;
+                    t.set("size", e.end_va.saturating_sub(e.start_va))?;
+                    t.set("offset", e.file_offset)?;
+                    t.set("readable", r)?;
+                    t.set("writable", w)?;
+                    t.set("executable", x)?;
+                    t.set("shared", s)?;
+                    t.set(
+                        "file_backed",
+                        (e.flags & kpm::HMKPM_VMA_FLAG_FILE_BACKED) != 0,
+                    )?;
+                    t.set(
+                        "anon_named",
+                        (e.flags & kpm::HMKPM_VMA_FLAG_ANON_NAMED) != 0,
+                    )?;
+                    t.set("special", (e.flags & kpm::HMKPM_VMA_FLAG_SPECIAL) != 0)?;
+                    t.set(
+                        "name_truncated",
+                        (e.flags & kpm::HMKPM_VMA_FLAG_NAME_TRUNCATED) != 0,
+                    )?;
+                    t.set("permissions", perms)?;
+                    t.set("name", e.name_string())?;
+                    out.set(idx + 1, t)?;
+                }
+                Ok(out)
+            },
+        )?,
+    )?;
+
+    // /proc fsnotify Filter Control (HMKPM v3.1.0 FSNOTIFY_CTL)
+    fn fsnotify_status_to_lua(
+        lua_ctx: &mlua::Lua,
+        st: &kpm::HmkpmFsnotifyStatus,
+    ) -> mlua::Result<mlua::Table> {
+        let t = lua_ctx.create_table()?;
+        t.set("hooked", st.hooked)?;
+        t.set("mode", st.mode_str())?;
+        t.set("mode_code", st.mode)?;
+        let uids_tbl = lua_ctx.create_table()?;
+        for (idx, &uid) in st.uids.iter().enumerate() {
+            uids_tbl.set(idx + 1, uid)?;
+        }
+        t.set("uids", uids_tbl)?;
+        Ok(t)
+    }
+
+    hmem.set(
+        "fsnotify_status",
+        lua.create_function(|lua_ctx, ()| {
+            let st = kpm::fsnotify_get_status().map_err(mlua::Error::runtime)?;
+            fsnotify_status_to_lua(lua_ctx, &st)
+        })?,
+    )?;
+
+    hmem.set(
+        "fsnotify_set_mode",
+        lua.create_function(|lua_ctx, mode_val: mlua::Value| {
+            let mode = match mode_val {
+                mlua::Value::Integer(n) => match n {
+                    0 => kpm::HMKPM_FSNOTIFY_OFF,
+                    1 => kpm::HMKPM_FSNOTIFY_GLOBAL,
+                    2 => kpm::HMKPM_FSNOTIFY_CALLER_UIDS,
+                    _ => return Err(mlua::Error::runtime(format!("Invalid fsnotify mode: {n}"))),
+                },
+                mlua::Value::String(s) => match s.to_str()?.trim().to_ascii_lowercase().as_str() {
+                    "off" => kpm::HMKPM_FSNOTIFY_OFF,
+                    "global" => kpm::HMKPM_FSNOTIFY_GLOBAL,
+                    "uids" | "caller_uids" => kpm::HMKPM_FSNOTIFY_CALLER_UIDS,
+                    other => {
+                        return Err(mlua::Error::runtime(format!(
+                            "Invalid fsnotify mode '{other}' (expected 'off', 'global', or 'uids')"
+                        )));
+                    }
+                },
+                _ => {
+                    return Err(mlua::Error::runtime(
+                        "fsnotify_set_mode expects 'off'|'global'|'uids' or integer 0..=2",
+                    ));
+                }
+            };
+            let st = kpm::fsnotify_set_mode(mode).map_err(mlua::Error::runtime)?;
+            fsnotify_status_to_lua(lua_ctx, &st)
+        })?,
+    )?;
+
+    hmem.set(
+        "fsnotify_add_uid",
+        lua.create_function(|lua_ctx, uid: u32| {
+            let st = kpm::fsnotify_add_uid(uid).map_err(mlua::Error::runtime)?;
+            fsnotify_status_to_lua(lua_ctx, &st)
+        })?,
+    )?;
+
+    hmem.set(
+        "fsnotify_del_uid",
+        lua.create_function(|lua_ctx, uid: u32| {
+            let st = kpm::fsnotify_del_uid(uid).map_err(mlua::Error::runtime)?;
+            fsnotify_status_to_lua(lua_ctx, &st)
+        })?,
+    )?;
+
+    hmem.set(
+        "fsnotify_clear_uids",
+        lua.create_function(|lua_ctx, ()| {
+            let st = kpm::fsnotify_clear_uids().map_err(mlua::Error::runtime)?;
+            fsnotify_status_to_lua(lua_ctx, &st)
+        })?,
+    )?;
+
+    hmem.set(
+        "fsnotify_set_uids",
+        lua.create_function(|lua_ctx, uids_tbl: mlua::Table| {
+            let mut uids = Vec::new();
+            for pair in uids_tbl.sequence_values::<u32>() {
+                uids.push(pair?);
+            }
+            let st = kpm::fsnotify_set_uids(&uids).map_err(mlua::Error::runtime)?;
+            fsnotify_status_to_lua(lua_ctx, &st)
+        })?,
+    )?;
+
+    // HMKPM v3.1.0 Runtime Telemetry & Feature Discovery
     hmem.set(
         "get_kpm_info",
         lua.create_function(|lua_ctx, ()| {
@@ -2938,6 +3101,34 @@ fn setup_environment(
             t.set("sw_pan_mode", info.sw_pan_mode_str())?;
             t.set("fsnotify_mode", info.fsnotify_mode_str())?;
             t.set("features", info.features)?;
+            t.set(
+                "supports_read_chain",
+                (info.features & kpm::HMKPM_FEATURE_READ_CHAIN) != 0,
+            )?;
+            t.set(
+                "supports_scan_refine",
+                (info.features & kpm::HMKPM_FEATURE_SCAN_REFINE) != 0,
+            )?;
+            t.set(
+                "supports_enum_regions",
+                (info.features & kpm::HMKPM_FEATURE_ENUM_REGIONS) != 0,
+            )?;
+            t.set(
+                "supports_scan_ext",
+                (info.features & kpm::HMKPM_FEATURE_SCAN_EXT) != 0,
+            )?;
+            t.set(
+                "supports_fsnotify_filter",
+                (info.features & kpm::HMKPM_FEATURE_FSNOTIFY_FILTER) != 0,
+            )?;
+            t.set(
+                "supports_enum_vmas",
+                (info.features & kpm::HMKPM_FEATURE_ENUM_VMAS) != 0,
+            )?;
+            t.set(
+                "supports_fsnotify_ctl",
+                (info.features & kpm::HMKPM_FEATURE_FSNOTIFY_CTL) != 0,
+            )?;
             Ok(t)
         })?,
     )?;
