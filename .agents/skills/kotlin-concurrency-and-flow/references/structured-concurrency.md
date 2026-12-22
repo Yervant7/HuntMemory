@@ -17,6 +17,10 @@ Most repositories, managers, use cases, and data sources should expose
    Do not flag an executor merely because it backs a `CoroutineDispatcher` or
    required thread-affinity adapter; verify that an explicit owner closes or
    stops it and that completion and failure remain observable.
+   For a JVM executor service adapted with `asCoroutineDispatcher()`, show
+   both owners: `withContext(dispatcher)` keeps execution in the caller's
+   coroutine hierarchy while selecting its thread, and the resource owner's
+   `dispatcher.close()` shuts down the backing executor.
 3. Replace a stored, injected, lazily created, or function-local `CoroutineScope`
    on a non-UI class with suspending APIs. A cancelled stored scope can make
    future launches silently do nothing.
@@ -25,9 +29,8 @@ Most repositories, managers, use cases, and data sources should expose
    may register, but must not launch.
 5. Keep a non-suspending launch only at the UI/state-holder boundary described
    below. Otherwise make the API suspend.
-6. Re-throw `CancellationException` from any broad catch around suspension.
-   A narrow timeout converted close to its own `withTimeout` is the exception;
-   catches of non-cancellation subtypes are also safe.
+6. Rethrow `CancellationException` from any broad catch around suspension.
+   Use `withTimeoutOrNull` when a boundary should translate its own timeout.
 7. Replace application `runBlocking` with suspension or a lifecycle-bound
    boundary. Use `runTest` in tests; use `runBlocking` only at a true blocking
    edge and keep it small.
@@ -78,9 +81,24 @@ try {
 }
 ```
 
-`currentCoroutineContext().ensureActive()` is suitable when ordinary failure is
-handled locally. `runCatching` needs the same guard, or a terminal
-`getOrThrow()`. Do not turn arbitrary cancellation into success.
+Trace cancellation from both jobs in the review. If an independently owned
+`Deferred` is cancelled while the caller is still active, its `await()`
+throws `CancellationException` to that active caller. The explicit rethrow
+propagates it, and the ordinary-failure fallback still handles other exceptions.
+`currentCoroutineContext().ensureActive()` alone can miss this path.
+With `runCatching`, rethrow a caught `CancellationException` before mapping a
+failure to a fallback, or propagate every failure with `getOrThrow()`.
+
+Use `withTimeoutOrNull` to translate only the timeout owned by that boundary.
+Cancellation from the caller or an uncaught nested timeout still propagates.
+Wrap a nullable success in a non-null value to distinguish it from timeout.
+
+```kotlin
+data class Loaded(val value: String?)
+
+suspend fun loadWithin(timeoutMillis: Long, load: suspend () -> String?): Loaded? =
+    withTimeoutOrNull(timeoutMillis) { Loaded(load()) }
+```
 
 ## Blocking boundaries
 

@@ -1,47 +1,54 @@
 {
-  "version": 1,
   "skills": {
     "android-intent-security": {
-      "source": "android/skills",
-      "sourceType": "github",
+      "commit": "8e780adf75c24cefcd8d0f239c4b9cd0a4227724",
+      "computedHash": "738b7a14d74465136295428dd39ab72e52558d14448aa696d3ba7f623ffa3e9d",
       "skillPath": "security/android-intent-security/SKILL.md",
-      "computedHash": "9f0e9b26ba6624d174f49225370ed3abcfdc2f8bff49b9b7cc997f81d5e08f6d"
+      "source": "android/skills",
+      "sourceType": "github"
     },
     "android-profiler": {
-      "source": "android/skills",
-      "sourceType": "github",
+      "commit": "8e780adf75c24cefcd8d0f239c4b9cd0a4227724",
+      "computedHash": "f9f3e7952702016e55cdb6d7c3c045d6a9fe1cbdcfd7cca378f6289bc43e7472",
       "skillPath": "profilers/android-profiler/SKILL.md",
-      "computedHash": "845c7c63503a3e8e59f38e889a2706214f0a239a68f1887ba1377506df534223"
+      "source": "android/skills",
+      "sourceType": "github"
     },
     "compose-performance": {
-      "source": "chrisbanes/skills",
-      "sourceType": "github",
+      "commit": "a06a4ed82f32257fbbd597778c686fe81a6da2b4",
+      "computedHash": "51273f9d67a269c8fd09403c243fdfc44fdc2cc7a7d6ac02cd721fb93dea907b",
       "skillPath": "skills/compose-performance/SKILL.md",
-      "computedHash": "6be34619d8d8717dd01453592944003b0af79dc4ac639831a90ee6bbf76f471e"
+      "source": "chrisbanes/skills",
+      "sourceType": "github"
     },
     "find-skills": {
-      "source": "vercel-labs/skills",
-      "sourceType": "github",
+      "commit": "248fea646fa7fdc2ebee05b7c083550047bc884b",
+      "computedHash": "049631f8f56e3cab50f24a50e0f05aaa2ba8f0181e68e15b4566dad0e5c03883",
       "skillPath": "skills/find-skills/SKILL.md",
-      "computedHash": "b146008599c31057cef1c145774cea5d5afb30e8f43fa802e47a4b461419aaaf"
+      "source": "vercel-labs/skills",
+      "sourceType": "github"
     },
     "kotlin-concurrency-and-flow": {
-      "source": "chrisbanes/skills",
-      "sourceType": "github",
+      "commit": "a06a4ed82f32257fbbd597778c686fe81a6da2b4",
+      "computedHash": "1f927b76c33bfb2055e3590d645a222f2e2f1c32383c66f32c3ff7f85509c098",
       "skillPath": "skills/kotlin-concurrency-and-flow/SKILL.md",
-      "computedHash": "1c7daac56a100809b2a5fcd7e51dbed1ae9150738d11daa020069d1a215bf25b"
+      "source": "chrisbanes/skills",
+      "sourceType": "github"
     },
     "r8-analyzer": {
-      "source": "android/skills",
-      "sourceType": "github",
+      "commit": "8e780adf75c24cefcd8d0f239c4b9cd0a4227724",
+      "computedHash": "eb942c0d84fc4022878f040dceb11be044d9ce8a8cf5d14bf5aebed867a3ac96",
       "skillPath": "performance/r8-analyzer/SKILL.md",
-      "computedHash": "69fdd394fe2b5658833a10a711511ac0ae422dfbbf1d981ce08a7fa9bbcf54df"
+      "source": "android/skills",
+      "sourceType": "github"
     },
     "rust-skills": {
-      "source": "leonardomso/rust-skills",
-      "sourceType": "github",
+      "commit": "0e94a9e517cb2539bfd30694f5d785f610c27374",
+      "computedHash": "b6f486972d704a07a85678ccf8f4a47b2a5a21d69e93eccc9caeb027dc8edadb",
       "skillPath": "SKILL.md",
-      "computedHash": "9719e9ebd94783d3436ed26156bf9bf2e4c7f63b3220d9d17ff90cba55c92bb8"
+      "source": "leonardomso/rust-skills",
+      "sourceType": "github"
     }
-  }
+  },
+  "version": 2
 }
