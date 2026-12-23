@@ -61,6 +61,6 @@ object OverlayPreferences {
         _opacity.value = clamped
         val prefs = runCatching { HuntMemApplication.sharedPreferences }
             .getOrElse { context.getSharedPreferences(HuntMemApplication.SP_NAME, Context.MODE_PRIVATE) }
-        prefs.edit(commit = true) { putFloat(KEY_OVERLAY_OPACITY, clamped) }
+        prefs.edit { putFloat(KEY_OVERLAY_OPACITY, clamped) }
     }
 }

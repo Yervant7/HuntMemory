@@ -45,6 +45,8 @@ class MemoryScanManager {
                 Log.w(TAG, "Failed to read $datatype at 0x${addr.toString(16)}")
                 null
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Log.e(TAG, "Error reading memory at 0x${addr.toString(16)}: ${e.message}")
             null

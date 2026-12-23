@@ -28,7 +28,9 @@ import dalvik.annotation.optimization.FastNative
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import java.io.File
+import java.util.concurrent.atomic.AtomicLong
 
 object NativeBridge {
 
@@ -58,35 +60,41 @@ object NativeBridge {
     fun loadLibrary(context: Context? = null, customLibDir: String? = null) {
         if (isLibraryLoaded) return
 
-        // 1. Try explicit directory passed from App process via Intent
-        if (!customLibDir.isNullOrBlank()) {
+        val expectedLibDir = context?.applicationInfo?.nativeLibraryDir
+            ?.takeIf { it.isNotBlank() }
+            ?.let { runCatching { File(it).canonicalFile }.getOrNull() }
+
+        // 1. Try explicit directory only if it matches the app's canonical nativeLibraryDir
+        if (!customLibDir.isNullOrBlank() && expectedLibDir != null) {
             try {
-                val libFile = File(customLibDir, "lib$LIB_NAME.so")
-                if (libFile.exists()) {
-                    System.load(libFile.absolutePath)
-                    isLibraryLoaded = true
-                    Log.i(TAG, "Native library loaded from customLibDir: ${libFile.absolutePath}")
-                    return
+                val candidateDir = File(customLibDir).canonicalFile
+                if (candidateDir == expectedLibDir) {
+                    val libFile = File(candidateDir, "lib$LIB_NAME.so").canonicalFile
+                    if (libFile.parentFile == expectedLibDir && libFile.isFile) {
+                        System.load(libFile.absolutePath)
+                        isLibraryLoaded = true
+                        Log.i(TAG, "Native library loaded from verified directory: ${libFile.absolutePath}")
+                        return
+                    } else {
+                        Log.w(TAG, "lib$LIB_NAME.so not found in verified directory")
+                    }
                 } else {
-                    Log.w(TAG, "lib$LIB_NAME.so not found in customLibDir: $customLibDir")
+                    Log.w(TAG, "Rejected untrusted native library directory")
                 }
             } catch (e: Throwable) {
-                Log.w(TAG, "Failed loading from customLibDir ($customLibDir): ${e.message}")
+                Log.w(TAG, "Failed loading from customLibDir: ${e.message}")
             }
         }
 
-        // 2. Try context.applicationInfo.nativeLibraryDir
-        if (context != null) {
+        // 2. Try context.applicationInfo.nativeLibraryDir directly
+        if (expectedLibDir != null) {
             try {
-                val libDir = context.applicationInfo.nativeLibraryDir
-                if (!libDir.isNullOrBlank()) {
-                    val libFile = File(libDir, "lib$LIB_NAME.so")
-                    if (libFile.exists()) {
-                        System.load(libFile.absolutePath)
-                        isLibraryLoaded = true
-                        Log.i(TAG, "Native library loaded from nativeLibraryDir: ${libFile.absolutePath}")
-                        return
-                    }
+                val libFile = File(expectedLibDir, "lib$LIB_NAME.so").canonicalFile
+                if (libFile.parentFile == expectedLibDir && libFile.isFile) {
+                    System.load(libFile.absolutePath)
+                    isLibraryLoaded = true
+                    Log.i(TAG, "Native library loaded from nativeLibraryDir: ${libFile.absolutePath}")
+                    return
                 }
             } catch (e: Throwable) {
                 Log.w(TAG, "Failed loading from context.applicationInfo.nativeLibraryDir: ${e.message}")
@@ -210,9 +218,11 @@ object NativeBridge {
 
     private val _hmkpmVersion = MutableStateFlow<HmkpmVersion?>(null)
     val hmkpmVersion: StateFlow<HmkpmVersion?> = _hmkpmVersion.asStateFlow()
+    private val hmkpmQueryGeneration = AtomicLong(0L)
 
     /** Clears the in-process HMKPM version cache (e.g., on root daemon disconnect/reconnect). */
     fun invalidateHmkpmCache() {
+        hmkpmQueryGeneration.incrementAndGet()
         _hmkpmVersion.value = null
     }
 
@@ -226,6 +236,7 @@ object NativeBridge {
             }
         }
 
+        val generation = hmkpmQueryGeneration.incrementAndGet()
         val s = HMemServiceConnection.service
         val jsonStr = if (s != null) {
             try {
@@ -240,7 +251,9 @@ object NativeBridge {
 
         if (jsonStr.isBlank()) {
             val disconnected = HmkpmVersion(available = false, error = "Service disconnected")
-            _hmkpmVersion.value = disconnected
+            if (hmkpmQueryGeneration.get() == generation && HMemServiceConnection.service === s) {
+                _hmkpmVersion.value = disconnected
+            }
             return disconnected
         }
 
@@ -294,7 +307,9 @@ object NativeBridge {
             HmkpmVersion(available = false, error = e.message)
         }
 
-        _hmkpmVersion.value = parsed
+        if (hmkpmQueryGeneration.get() == generation && HMemServiceConnection.service === s) {
+            _hmkpmVersion.value = parsed
+        }
         return parsed
     }
 
@@ -352,8 +367,8 @@ object NativeBridge {
         }
         val status = parseFsnotifyStatusJson(jsonStr)
         if (status.available) {
-            _hmkpmVersion.value?.let { current ->
-                _hmkpmVersion.value = current.copy(fsnotifyMode = status.mode)
+            _hmkpmVersion.update { current ->
+                current?.copy(fsnotifyMode = status.mode)
             }
         }
         return status
@@ -607,6 +622,101 @@ object NativeBridge {
         } else {
             false
         }
+    }
+
+    /** Checks whether target PID exists via zero-FD kill(pid, 0) in UID 0 daemon. */
+    @FastNative
+    external fun nativeIsProcessAlive(pid: Int): Boolean
+
+    fun isProcessAlive(pid: Int): Boolean {
+        val s = HMemServiceConnection.service ?: return false
+        return try {
+            s.nativeIsProcessAlive(pid)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    data class BatchReadEntry(
+        val valueStr: String?,
+        val isFrozen: Boolean
+    )
+
+    data class BatchReadResult(
+        val processDead: Boolean,
+        val entries: List<BatchReadEntry>
+    )
+
+    /** Batch reads typed values and freeze flags in a single Binder IPC transaction. */
+    external fun nativeBatchReadWithFreezeBinary(
+        pid: Int,
+        payload: ByteArray
+    ): ByteArray?
+
+    fun batchReadWithFreezeBinary(
+        pid: Int,
+        payload: ByteArray
+    ): ByteArray? {
+        val s = HMemServiceConnection.service ?: return null
+        return try {
+            s.nativeBatchReadWithFreezeBinary(pid, payload)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun valueTypeToBatchCode(valueType: String): Byte = when (valueType.lowercase().trim()) {
+        "byte", "i8", "u8", "b" -> 0
+        "short", "i16", "u16", "w", "word" -> 1
+        "int", "i32", "u32", "d", "dword" -> 2
+        "long", "i64", "u64", "q", "qword" -> 3
+        "float", "f32", "f", "single" -> 4
+        "double", "f64", "d64" -> 5
+        "float16", "f16", "half", "h" -> 6
+        "obscured_int", "obscuredint", "actk_int", "xor_int", "xor_i32", "xori32", "obscured" -> 7
+        "obscured_float", "obscuredfloat", "actk_float", "xor_float", "xor_f32", "xorf32" -> 8
+        "obscured_double", "obscureddouble", "actk_double", "xor_double", "xor_f64", "xorf64" -> 9
+        "obscured_long", "obscuredlong", "actk_long", "xor_long", "xor_i64", "xori64" -> 10
+        "big_double", "bigdouble" -> 11
+        else -> 2
+    }
+
+    fun encodeBatchReadRequest(items: List<Pair<Long, String>>): ByteArray {
+        val totalSize = 4 + items.size * 9
+        val buffer = java.nio.ByteBuffer.allocate(totalSize).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        buffer.putInt(items.size)
+        for ((addr, valueType) in items) {
+            buffer.putLong(addr)
+            buffer.put(valueTypeToBatchCode(valueType))
+        }
+        return buffer.array()
+    }
+
+    fun decodeBatchReadWithFreeze(bytes: ByteArray?): BatchReadResult? {
+        if (bytes == null || bytes.size < 5) return null
+        val buffer = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        val status = buffer.get().toInt() and 0xFF
+        val count = buffer.int
+        if (status == 1) {
+            return BatchReadResult(processDead = true, entries = emptyList())
+        }
+        val entries = ArrayList<BatchReadEntry>(count.coerceAtLeast(0))
+        for (i in 0 until count) {
+            if (buffer.remaining() < 2) break
+            val flags = buffer.get().toInt() and 0xFF
+            val readOk = (flags and (1 shl 0)) != 0
+            val isFrozen = (flags and (1 shl 1)) != 0
+            val valLen = buffer.get().toInt() and 0xFF
+            val valueStr = if (valLen > 0 && buffer.remaining() >= valLen) {
+                val start = buffer.position()
+                buffer.position(start + valLen)
+                if (readOk) String(bytes, start, valLen, Charsets.UTF_8) else null
+            } else {
+                if (readOk && valLen == 0) "" else null
+            }
+            entries.add(BatchReadEntry(valueStr = valueStr, isFrozen = isFrozen))
+        }
+        return BatchReadResult(processDead = false, entries = entries)
     }
 
     /**

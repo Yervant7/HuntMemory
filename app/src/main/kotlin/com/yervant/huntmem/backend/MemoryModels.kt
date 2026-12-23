@@ -20,7 +20,6 @@
 
 package com.yervant.huntmem.backend
 
-import androidx.annotation.Keep
 import androidx.compose.runtime.Immutable
 import java.util.UUID
 
@@ -40,7 +39,6 @@ import java.util.UUID
  * @property permissions Region protection string (e.g. "rw-p", "r-xp").
  * @property previousValue Prior value before the latest live refresh or refinement.
  */
-@Keep
 @Immutable
 data class MatchInfo(
     val id: String,

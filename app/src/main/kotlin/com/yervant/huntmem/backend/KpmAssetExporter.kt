@@ -23,7 +23,10 @@ package com.yervant.huntmem.backend
 import android.content.Context
 import android.net.Uri
 import com.yervant.huntmem.BuildConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.IOException
 
@@ -33,27 +36,44 @@ import java.io.IOException
  */
 object KpmAssetExporter {
 
+    private const val COPY_BUFFER_SIZE = 8 * 1024
+
     /**
      * Copies the bundled HMKPM asset (`BuildConfig.HMKPM_ASSET_NAME`) to [destinationUri].
      * Returns the number of bytes written on success.
      */
     suspend fun exportBundledKpm(context: Context, destinationUri: Uri): Result<Long> =
         withContext(Dispatchers.IO) {
-            runCatching {
+            try {
                 val appContext = context.applicationContext
                 val outputStream = appContext.contentResolver.openOutputStream(destinationUri)
                     ?: throw IOException("Unable to open destination URI for writing")
 
+                val coroutineCtx = currentCoroutineContext()
                 val bytesWritten = appContext.assets.open(BuildConfig.HMKPM_ASSET_NAME).use { input ->
                     outputStream.use { output ->
-                        input.copyTo(output)
+                        val buffer = ByteArray(COPY_BUFFER_SIZE)
+                        var totalBytes = 0L
+                        while (true) {
+                            coroutineCtx.ensureActive()
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            output.write(buffer, 0, read)
+                            totalBytes += read
+                        }
+                        output.flush()
+                        totalBytes
                     }
                 }
 
                 if (bytesWritten <= 0L) {
                     throw IOException("Exported HMKPM asset is empty")
                 }
-                bytesWritten
+                Result.success(bytesWritten)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Result.failure(t)
             }
         }
 }

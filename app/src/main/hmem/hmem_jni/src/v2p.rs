@@ -102,25 +102,25 @@ fn coalesce_v2p_entries(
             let block_end = block_start.saturating_add(page_sz);
             highest_covered_end = highest_covered_end.max(block_end);
 
-            if let Some((_, r_end)) = cur_range {
-                if block_start <= *r_end {
-                    *r_end = (*r_end).max(block_end);
+            if let Some((c_start, c_end)) = cur_range.as_mut() {
+                if block_start <= *c_end {
+                    *c_end = (*c_end).max(block_end);
                 } else {
-                    let (c_start, c_end) = cur_range.take().unwrap();
-                    let r_start = c_start.max(start);
-                    let clamped_end = c_end.min(end);
+                    let r_start = (*c_start).max(start);
+                    let clamped_end = (*c_end).min(end);
                     if r_start < clamped_end {
                         ranges.push((r_start, clamped_end));
                     }
-                    *cur_range = Some((block_start, block_end));
+                    *c_start = block_start;
+                    *c_end = block_end;
                 }
             } else {
                 *cur_range = Some((block_start, block_end));
             }
         } else if let Some((_, r_end)) = *cur_range
             && probe_va >= r_end
+            && let Some((c_start, c_end)) = cur_range.take()
         {
-            let (c_start, c_end) = cur_range.take().unwrap();
             let r_start = c_start.max(start);
             let clamped_end = c_end.min(end);
             if r_start < clamped_end {
@@ -165,6 +165,7 @@ pub struct V2pReader {
     pid: u32,
     page_size: u64,
     entries: Vec<HmkpmV2pEntry>,
+    syscall_buf: kpm::AlignedHeapBuf,
 }
 
 impl V2pReader {
@@ -177,6 +178,7 @@ impl V2pReader {
             pid,
             page_size: system_page_size(),
             entries: Vec::with_capacity(V2P_DEFAULT_BATCH_SIZE),
+            syscall_buf: kpm::AlignedHeapBuf::new(0),
         })
     }
 
@@ -223,7 +225,7 @@ impl V2pReader {
                 break;
             }
 
-            kpm::v2p_batch(self.pid, &mut self.entries)?;
+            kpm::v2p_batch_with_buf(self.pid, &mut self.entries, &mut self.syscall_buf)?;
 
             for entry in &self.entries {
                 if (entry.flags & flags_mask) != 0 {
@@ -282,7 +284,7 @@ impl V2pReader {
                 break;
             }
 
-            kpm::v2p_batch(self.pid, &mut self.entries)?;
+            kpm::v2p_batch_with_buf(self.pid, &mut self.entries, &mut self.syscall_buf)?;
 
             let covered_end = coalesce_v2p_entries(
                 &self.entries,

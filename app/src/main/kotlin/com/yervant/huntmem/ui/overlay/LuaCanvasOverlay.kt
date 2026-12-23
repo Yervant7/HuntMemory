@@ -49,6 +49,16 @@ fun LuaCanvasOverlay(
     modifier: Modifier = Modifier
 ) {
     val isVisible by LuaUiBridge.isCanvasVisible.collectAsState()
+    if (!isVisible) {
+        return
+    }
+    LuaCanvasDrawSurface(modifier = modifier)
+}
+
+@Composable
+private fun LuaCanvasDrawSurface(
+    modifier: Modifier = Modifier
+) {
     val commandsState = LuaUiBridge.canvasCommands.collectAsState()
 
     val textPaint = remember {
@@ -57,10 +67,6 @@ fun LuaCanvasOverlay(
             typeface = Typeface.MONOSPACE
             style = Paint.Style.FILL
         }
-    }
-
-    if (!isVisible) {
-        return
     }
 
     Spacer(

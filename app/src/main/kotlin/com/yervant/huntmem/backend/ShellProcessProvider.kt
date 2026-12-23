@@ -20,7 +20,6 @@
 
 package com.yervant.huntmem.backend
 
-import android.graphics.drawable.Drawable
 import androidx.compose.runtime.Immutable
 import com.topjohnwu.superuser.Shell
 
@@ -29,8 +28,7 @@ data class ProcessInfo(
     val pid: String,
     val uid: Int,
     val packageName: String,
-    val memory: String,
-    val icon: Drawable? = null
+    val memory: String
 )
 
 class ShellProcessProvider {

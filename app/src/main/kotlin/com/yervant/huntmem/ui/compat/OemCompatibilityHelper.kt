@@ -200,6 +200,7 @@ object OemCompatibilityHelper {
                     putExtra("extra_pkgname", pkg)
                 },
                 Intent("miui.intent.action.APP_PERM_EDITOR").apply {
+                    setPackage("com.miui.securitycenter")
                     putExtra("extra_pkgname", pkg)
                 },
                 Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, "package:$pkg".toUri())

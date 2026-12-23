@@ -22,7 +22,6 @@ package com.yervant.huntmem.backend
 
 import android.annotation.SuppressLint
 import android.util.Log
-import androidx.annotation.Keep
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -34,7 +33,6 @@ object MemoryEngine {
 
     private const val TAG = "MemoryEngine"
 
-    @Keep
     data class MemoryMapEntry(
         val start: Long,
         val end: Long,
@@ -46,7 +44,6 @@ object MemoryEngine {
         val mergedCount: Int = 1
     )
 
-    @Keep
     data class MemoryMapOptions(
         val requireRead: Boolean = true,
         val requireWrite: Boolean = false,
@@ -62,7 +59,6 @@ object MemoryEngine {
         }
     }
 
-    @Keep
     data class LuaExecutionResult(
         val success: Boolean,
         val output: String,
@@ -70,6 +66,7 @@ object MemoryEngine {
         val result: String? = null
     )
 
+    @Volatile
     var globalMapOptions = MemoryMapOptions()
 
     enum class ScanEngineMode(val code: Int) {
@@ -86,10 +83,11 @@ object MemoryEngine {
         }
     }
 
+    @Volatile
     var globalScanEngineMode: ScanEngineMode = ScanEngineMode.RUST_NEON
         set(value) {
             field = value
-            NativeBridge.setScanEngineMode(value.code)
+            HMemServiceConnection.syncScanEngineMode(value.code)
         }
 
     fun updateScanEngineMode(mode: ScanEngineMode) {
@@ -696,6 +694,8 @@ object MemoryEngine {
                         s.toLongOrNull(16)
                     }
                 }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 Log.e(TAG, "Error evaluating address expression '$expr': ${e.message}")
                 null

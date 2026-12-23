@@ -117,6 +117,7 @@ import com.yervant.huntmem.ui.overlay.tabs.LuaDialog
 import com.yervant.huntmem.ui.overlay.tabs.LuaScriptRunner
 import com.yervant.huntmem.ui.overlay.tabs.LuaScriptTab
 import com.yervant.huntmem.ui.overlay.tabs.LuaUiBridge
+import com.yervant.huntmem.ui.overlay.tabs.MemoryScanRunner
 import com.yervant.huntmem.ui.overlay.tabs.MemoryScanTab
 import com.yervant.huntmem.ui.overlay.tabs.ProcessScreen
 import com.yervant.huntmem.ui.overlay.tabs.ProcessViewModel
@@ -124,8 +125,6 @@ import com.yervant.huntmem.ui.theme.ComponentStyles
 import com.yervant.huntmem.ui.theme.HuntMemTheme
 import com.yervant.huntmem.ui.theme.SuccessEmerald
 import kotlin.time.Duration.Companion.milliseconds
-
-val LocalOverlayOpacity = androidx.compose.runtime.compositionLocalOf { OverlayPreferences.DEFAULT_OVERLAY_OPACITY }
 
 @Composable
 fun FloatingIcon(
@@ -167,6 +166,7 @@ fun MenuOverlayContent(
     uiState: OverlayUiState,
     viewModel: ProcessViewModel,
     luaScriptRunner: LuaScriptRunner,
+    memoryScanRunner: MemoryScanRunner,
     context: Context,
     dialogCallback: DialogCallback,
     onToggleMenu: () -> Unit,
@@ -189,6 +189,7 @@ fun MenuOverlayContent(
                     onOpacityChange = onOpacityChange,
                     viewModel = viewModel,
                     luaScriptRunner = luaScriptRunner,
+                    memoryScanRunner = memoryScanRunner,
                     context = context,
                     dialogCallback = dialogCallback,
                     onClose = onToggleMenu,
@@ -224,6 +225,7 @@ fun MenuContent(
     onOpacityChange: (Float) -> Unit = {},
     viewModel: ProcessViewModel,
     luaScriptRunner: LuaScriptRunner,
+    memoryScanRunner: MemoryScanRunner,
     context: Context,
     dialogCallback: DialogCallback,
     onClose: () -> Unit
@@ -244,11 +246,10 @@ fun MenuContent(
     val windowHeightDp = with(density) { windowInfo.containerSize.height.toDp() }
     val isCompactHeight = windowHeightDp < 500.dp
 
-    CompositionLocalProvider(LocalOverlayOpacity provides opacity) {
-        Scaffold(
-            modifier = Modifier
-                .fillMaxSize()
-                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
+    Scaffold(
+        modifier = Modifier
+            .fillMaxSize()
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
             containerColor = MaterialTheme.colorScheme.surface.copy(alpha = opacity),
             contentWindowInsets = WindowInsets(0, 0, 0, 0),
             topBar = {
@@ -401,6 +402,7 @@ fun MenuContent(
                 1 -> MemoryScanTab(
                     context = context,
                     dialogCallback = dialogCallback,
+                    memoryScanRunner = memoryScanRunner,
                     onNavigateToProcesses = { onTabSelected(0) }
                 )
                 2 -> AddressTableTab(
@@ -419,7 +421,6 @@ fun MenuContent(
             }
         }
     }
-}
 }
 
 @Composable
@@ -491,17 +492,16 @@ fun LuaDialogManager() {
 
 @Composable
 fun LuaToastOverlay() {
-    val toastMessage by LuaUiBridge.toastMessage.collectAsState()
+    val toast by LuaUiBridge.toastMessage.collectAsState()
 
-    LaunchedEffect(toastMessage) {
-        if (toastMessage != null) {
-            delay(2500L.milliseconds)
-            LuaUiBridge.dismissToast()
-        }
+    LaunchedEffect(toast?.id) {
+        val currentToast = toast ?: return@LaunchedEffect
+        delay(2500L.milliseconds)
+        LuaUiBridge.dismissToast(currentToast.id)
     }
 
     AnimatedVisibility(
-        visible = toastMessage != null,
+        visible = toast != null,
         enter = fadeIn() + slideInVertically(initialOffsetY = { -it }),
         exit = fadeOut() + slideOutVertically(targetOffsetY = { -it }),
         modifier = Modifier
@@ -517,10 +517,12 @@ fun LuaToastOverlay() {
                 shape = RoundedCornerShape(10.dp),
                 color = MaterialTheme.colorScheme.inverseSurface.copy(alpha = 0.95f),
                 shadowElevation = 8.dp,
-                modifier = Modifier.clickable { LuaUiBridge.dismissToast() }
+                modifier = Modifier.clickable {
+                    toast?.let { LuaUiBridge.dismissToast(it.id) }
+                }
             ) {
                 Text(
-                    text = toastMessage ?: "",
+                    text = toast?.message ?: "",
                     color = MaterialTheme.colorScheme.inverseOnSurface,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium,
@@ -610,9 +612,13 @@ fun LuaMultiChoiceDialog(
     val windowHeightDp = with(density) { windowInfo.containerSize.height.toDp() }
     val maxListHeight = (windowHeightDp * 0.45f).coerceAtLeast(130.dp)
 
-    val selections = remember { mutableStateListOf<Boolean>().apply { addAll(initialSelected) } }
-    while (selections.size < items.size) {
-        selections.add(false)
+    val selections = remember(items.size, initialSelected) {
+        mutableStateListOf<Boolean>().apply {
+            addAll(initialSelected)
+            while (size < items.size) {
+                add(false)
+            }
+        }
     }
 
     CustomDialog(onDismissRequest = onDismiss) {

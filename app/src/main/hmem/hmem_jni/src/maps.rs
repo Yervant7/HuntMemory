@@ -18,10 +18,23 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
+use crate::logger;
 use crate::types::MemoryRegion;
 use crate::v2p::{PAGE_FLAG_PRESENT, V2pReader};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
+
+/// Formats POSIX/maps permission flags into a 4-character ASCII string without `format!`.
+#[inline]
+pub(crate) fn format_perms_ascii(read: bool, write: bool, exec: bool, shared: bool) -> String {
+    let perms = [
+        if read { b'r' } else { b'-' },
+        if write { b'w' } else { b'-' },
+        if exec { b'x' } else { b'-' },
+        if shared { b's' } else { b'p' },
+    ];
+    String::from_utf8(perms.to_vec()).unwrap_or_else(|_| "----".to_string())
+}
 
 #[derive(Debug, Clone)]
 pub struct MapsOptions {
@@ -83,22 +96,12 @@ pub fn enum_regions_to_memory_regions(
             continue;
         }
 
-        let mut perms = [b'-'; 4];
-        if has_read {
-            perms[0] = b'r';
-        }
-        if has_write {
-            perms[1] = b'w';
-        }
-        if has_exec {
-            perms[2] = b'x';
-        }
-        perms[3] = b'p';
+        let permissions = format_perms_ascii(has_read, has_write, has_exec, false);
 
         regions.push(MemoryRegion {
             start,
             end,
-            permissions: String::from_utf8_lossy(&perms).into_owned(),
+            permissions,
             offset: 0,
             path: String::new(),
             merged_count: 1,
@@ -162,22 +165,12 @@ pub fn enum_vmas_to_memory_regions(
             }
         }
 
-        let mut perms = [b'-'; 4];
-        if has_read {
-            perms[0] = b'r';
-        }
-        if has_write {
-            perms[1] = b'w';
-        }
-        if has_exec {
-            perms[2] = b'x';
-        }
-        perms[3] = if is_shared { b's' } else { b'p' };
+        let permissions = format_perms_ascii(has_read, has_write, has_exec, is_shared);
 
         regions.push(MemoryRegion {
             start,
             end,
-            permissions: String::from_utf8_lossy(&perms).into_owned(),
+            permissions,
             offset: entry.file_offset,
             path,
             merged_count: 1,
@@ -238,19 +231,33 @@ pub fn parse_maps(pid: u32, opts: &MapsOptions) -> Result<Vec<MemoryRegion>, Str
         } else {
             0
         };
-        if let Ok(entries) = crate::kpm::enum_vmas(pid, vma_flags, 0, 0) {
-            let has_anon_named = entries
-                .iter()
-                .any(|e| (e.flags & crate::kpm::HMKPM_VMA_FLAG_ANON_NAMED) != 0);
-            if has_anon_named {
-                let mut v2p_scanner = V2pReader::new(pid).ok();
-                return Ok(enum_vmas_to_memory_regions(
-                    &entries,
-                    opts,
-                    v2p_scanner.as_mut(),
-                ));
+        match crate::kpm::enum_vmas(pid, vma_flags, 0, 0) {
+            Ok(entries) => {
+                let has_anon_named = entries
+                    .iter()
+                    .any(|e| (e.flags & crate::kpm::HMKPM_VMA_FLAG_ANON_NAMED) != 0);
+                if has_anon_named {
+                    let mut v2p_scanner = match V2pReader::new(pid) {
+                        Ok(reader) => Some(reader),
+                        Err(e) => {
+                            logger::debug(
+                                "Maps",
+                                &format!("V2pReader unavailable for pid={pid}: {e}"),
+                            );
+                            None
+                        }
+                    };
+                    return Ok(enum_vmas_to_memory_regions(
+                        &entries,
+                        opts,
+                        v2p_scanner.as_mut(),
+                    ));
+                }
+                fallback_vmas = Some(entries);
             }
-            fallback_vmas = Some(entries);
+            Err(e) => {
+                logger::debug("Maps", &format!("enum_vmas fallback for pid={pid}: {e}"));
+            }
         }
     }
 
@@ -259,7 +266,13 @@ pub fn parse_maps(pid: u32, opts: &MapsOptions) -> Result<Vec<MemoryRegion>, Str
         Ok(f) => f,
         Err(open_err) => {
             if let Some(entries) = fallback_vmas {
-                let mut v2p_scanner = V2pReader::new(pid).ok();
+                let mut v2p_scanner = match V2pReader::new(pid) {
+                    Ok(reader) => Some(reader),
+                    Err(e) => {
+                        logger::debug("Maps", &format!("V2pReader unavailable for pid={pid}: {e}"));
+                        None
+                    }
+                };
                 return Ok(enum_vmas_to_memory_regions(
                     &entries,
                     opts,
@@ -272,8 +285,14 @@ pub fn parse_maps(pid: u32, opts: &MapsOptions) -> Result<Vec<MemoryRegion>, Str
                 } else {
                     0
                 };
-                if let Ok(entries) = crate::kpm::enum_regions(pid, enum_flags, 0, 0) {
-                    return Ok(enum_regions_to_memory_regions(&entries, opts));
+                match crate::kpm::enum_regions(pid, enum_flags, 0, 0) {
+                    Ok(entries) => return Ok(enum_regions_to_memory_regions(&entries, opts)),
+                    Err(e) => {
+                        logger::debug(
+                            "Maps",
+                            &format!("enum_regions fallback failed for pid={pid}: {e}"),
+                        );
+                    }
                 }
             }
             return Err(format!("Cannot read {maps_path}: {open_err}"));
@@ -285,7 +304,13 @@ pub fn parse_maps(pid: u32, opts: &MapsOptions) -> Result<Vec<MemoryRegion>, Str
 
     // Initialize V2P reader to filter non-resident pages via direct kernel MMU translation.
     // Graceful fallback if V2P is not supported or fails to initialize.
-    let mut scanner = V2pReader::new(pid).ok();
+    let mut scanner = match V2pReader::new(pid) {
+        Ok(reader) => Some(reader),
+        Err(e) => {
+            logger::debug("Maps", &format!("V2pReader unavailable for pid={pid}: {e}"));
+            None
+        }
+    };
     let mut raw_line = Vec::with_capacity(512);
 
     loop {
@@ -398,7 +423,9 @@ pub fn merge_adjacent_regions(regions: Vec<MemoryRegion>) -> Vec<MemoryRegion> {
 
     let mut merged = Vec::with_capacity(regions.len());
     let mut iter = regions.into_iter();
-    let mut current = iter.next().unwrap();
+    let Some(mut current) = iter.next() else {
+        return merged;
+    };
 
     for next in iter {
         let is_adjacent = current.end == next.start;
@@ -608,11 +635,16 @@ pub fn get_module_base_opt(pid: u32, module_name: &str) -> Result<Option<u64>, S
         return Ok(None);
     }
 
-    if crate::kpm::is_feature_supported(crate::kpm::HMKPM_FEATURE_ENUM_VMAS)
-        && let Ok(entries) =
-            crate::kpm::enum_vmas(pid, crate::kpm::HMKPM_ENUM_VMA_FLAG_FILE_ONLY, 0, 0)
-    {
-        return Ok(find_module_base_in_vmas(&entries, module_name));
+    if crate::kpm::is_feature_supported(crate::kpm::HMKPM_FEATURE_ENUM_VMAS) {
+        match crate::kpm::enum_vmas(pid, crate::kpm::HMKPM_ENUM_VMA_FLAG_FILE_ONLY, 0, 0) {
+            Ok(entries) => return Ok(find_module_base_in_vmas(&entries, module_name)),
+            Err(e) => {
+                logger::debug(
+                    "Maps",
+                    &format!("enum_vmas module base fallback for pid={pid}: {e}"),
+                );
+            }
+        }
     }
 
     let maps_path = format!("/proc/{pid}/maps");
@@ -718,15 +750,12 @@ pub fn path_matches_module(path: &str, module_name: &str) -> bool {
 }
 
 /// Filters memory regions by known types and/or custom filters.
-pub fn filter_regions(
+pub fn filter_regions<S: AsRef<str>>(
     regions: &[MemoryRegion],
-    filter_types: &[String],
-    custom_filter: Option<String>,
+    filter_types: &[S],
+    custom_filter: Option<&str>,
 ) -> Vec<MemoryRegion> {
-    let custom = custom_filter
-        .as_deref()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
+    let custom = custom_filter.map(str::trim).filter(|s| !s.is_empty());
 
     if filter_types.is_empty() {
         return match custom {
@@ -742,7 +771,7 @@ pub fn filter_regions(
     // Pre-uppercase filter types once to eliminate allocations in the inner loop
     let upper_types: Vec<String> = filter_types
         .iter()
-        .map(|s| s.trim().to_ascii_uppercase())
+        .map(|s| s.as_ref().trim().to_ascii_uppercase())
         .collect();
 
     let has_custom_type = upper_types.iter().any(|t| t == "CUSTOM");

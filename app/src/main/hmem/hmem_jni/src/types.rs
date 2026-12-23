@@ -134,6 +134,7 @@ pub fn f16_to_f32(h: u16) -> f32 {
 }
 
 /// Software conversion from 32-bit single-precision float to IEEE 754 16-bit half-precision
+/// using round-to-nearest-even rounding.
 #[inline]
 pub fn f32_to_f16(f: f32) -> u16 {
     let bits = f.to_bits();
@@ -146,7 +147,7 @@ pub fn f32_to_f16(f: f32) -> u16 {
         let h_frac = if frac != 0 { 0x200 } else { 0 };
         ((sign << 15) | (0x1F << 10) | h_frac) as u16
     } else {
-        let new_exp = exp - 127 + 15;
+        let mut new_exp = exp - 127 + 15;
         if new_exp >= 0x1F {
             // Overflow to infinity
             ((sign << 15) | (0x1F << 10)) as u16
@@ -155,15 +156,31 @@ pub fn f32_to_f16(f: f32) -> u16 {
                 // Underflow to zero
                 (sign << 15) as u16
             } else {
-                // Subnormal in f16
+                // Subnormal in f16 with round-to-nearest-even
                 let full_frac = frac | 0x0080_0000;
                 let shift = (14 - new_exp) as u32;
-                let h_frac = full_frac >> shift;
+                let mut h_frac = full_frac >> shift;
+                let rem = full_frac & ((1u32 << shift) - 1);
+                let half = 1u32 << (shift - 1);
+                if rem > half || (rem == half && (h_frac & 1) != 0) {
+                    h_frac += 1;
+                }
                 ((sign << 15) | h_frac) as u16
             }
         } else {
-            // Normal number: truncate/round
-            let h_frac = frac >> 13;
+            // Normal number with round-to-nearest-even
+            let mut h_frac = frac >> 13;
+            let rem = frac & 0x1FFF;
+            if rem > 0x1000 || (rem == 0x1000 && (h_frac & 1) != 0) {
+                h_frac += 1;
+                if h_frac == 0x400 {
+                    h_frac = 0;
+                    new_exp += 1;
+                    if new_exp >= 0x1F {
+                        return ((sign << 15) | (0x1F << 10)) as u16;
+                    }
+                }
+            }
             ((sign << 15) | ((new_exp as u32) << 10) | h_frac) as u16
         }
     }
@@ -248,6 +265,9 @@ impl BigDouble {
         }
 
         if let Ok(v) = clean.parse::<f64>() {
+            if !v.is_finite() {
+                return Err(format!("Non-finite BigDouble value '{s}'"));
+            }
             if v == 0.0 {
                 return Ok(BigDouble {
                     mantissa: 0.0,
@@ -281,21 +301,31 @@ pub fn parse_group_spec(
     spec: &str,
     default_vtype: ValueType,
 ) -> Result<(Vec<GroupTargetItem>, usize), String> {
-    let parts: Vec<&str> = spec.split(':').collect();
-    if parts.is_empty() {
-        return Err("Invalid group specification".into());
-    }
+    let trimmed = spec.trim();
+    let Some(last_semi_idx) = trimmed.rfind(';') else {
+        return Err("Group spec requires at least two values separated by ';'".into());
+    };
+
+    let after_semi = trimmed[last_semi_idx + 1..].trim_start();
+    let tail_start = trimmed.len() - after_semi.len();
+    let colon_count = after_semi.matches(':').count();
 
     let mut distance: usize = 512;
-    let vals_str = if parts.len() > 1 {
-        if let Ok(dist) = parts[parts.len() - 1].trim().parse::<usize>() {
+    let vals_str = if colon_count > 0
+        && let Some((dist_colon_idx, _)) = after_semi.rmatch_indices(':').next()
+    {
+        let before_dist = after_semi[..dist_colon_idx].trim();
+        let maybe_dist = after_semi[dist_colon_idx + 1..].trim();
+        if let Ok(dist) = maybe_dist.parse::<usize>()
+            && (colon_count >= 2 || ValueType::from_str(before_dist).is_err())
+        {
             distance = dist;
-            parts[..parts.len() - 1].join(":")
+            trimmed[..tail_start + dist_colon_idx].trim_end()
         } else {
-            parts.join(":")
+            trimmed
         }
     } else {
-        parts[0].to_string()
+        trimmed
     };
 
     let raw_items: Vec<&str> = vals_str.split(';').collect();
@@ -310,11 +340,9 @@ pub fn parse_group_spec(
             continue;
         }
 
-        if item.contains(':') {
-            let item_parts: Vec<&str> = item.splitn(2, ':').collect();
-            let vt = ValueType::from_str(item_parts[0])?;
-            let val_str = item_parts[1].trim();
-            let b = value_str_to_bytes(val_str, vt)?;
+        if let Some((type_part, val_part)) = item.split_once(':') {
+            let vt = ValueType::from_str(type_part)?;
+            let b = value_str_to_bytes(val_part.trim(), vt)?;
             target_items.push(GroupTargetItem {
                 value_type: vt,
                 target_bytes: b,
@@ -402,7 +430,7 @@ impl ScanOperator {
             "greaterequal" | ">=" => Ok(ScanOperator::GreaterEqual),
             "lessequal" | "<=" => Ok(ScanOperator::LessEqual),
             "update" => Ok(ScanOperator::Update),
-            _ => Ok(ScanOperator::Equal),
+            _ => Err(format!("Unsupported scan operator: {s}")),
         }
     }
 
@@ -475,27 +503,7 @@ pub struct ScanSession {
 
 impl ScanSession {
     pub fn to_scan_matches(&self, max_count: usize) -> Vec<ScanMatch> {
-        let count = self.matches.len().min(max_count);
-        let mut result = Vec::with_capacity(count);
-
-        for m in self.matches.iter().take(count) {
-            let region = self.regions.get(m.region_idx as usize);
-            let val_bytes = m.raw_value.to_le_bytes();
-            let vtype = m.value_type;
-            let val_str = bytes_to_value_str(&val_bytes[..vtype.size()], vtype);
-
-            result.push(ScanMatch {
-                address: m.address,
-                value: val_str,
-                region_start: region.map(|r| r.start).unwrap_or(0),
-                region_end: region.map(|r| r.end).unwrap_or(0),
-                permissions: region.map(|r| r.permissions.clone()).unwrap_or_default(),
-                path: region.map(|r| r.path.clone()).unwrap_or_default(),
-                value_type: vtype.as_str().to_string(),
-            });
-        }
-
-        result
+        self.get_page(0, max_count)
     }
 
     pub fn get_page(&self, offset: usize, limit: usize) -> Vec<ScanMatch> {
@@ -537,14 +545,16 @@ impl ScanSession {
         let slice = &self.matches[offset..end];
         let mut result = Vec::with_capacity(slice.len());
 
-        let batch_results = if pid > 0 {
+        let mut batch_buf = crate::kpm::AlignedHeapBuf::new(0);
+        let mut batch_spans: Vec<Option<(usize, usize)>> = Vec::new();
+        let batch_ok = if pid > 0 {
             let reqs: Vec<(u64, usize)> = slice
                 .iter()
                 .map(|m| (m.address, m.value_type.size()))
                 .collect();
-            crate::kpm::read_batch(pid, &reqs).ok()
+            crate::kpm::read_batch_into(pid, &reqs, &mut batch_buf, &mut batch_spans).is_ok()
         } else {
-            None
+            false
         };
 
         for (i, m) in slice.iter().enumerate() {
@@ -553,11 +563,11 @@ impl ScanSession {
             let size = vtype.size();
             let mut val_bytes = m.raw_value.to_le_bytes();
 
-            if let Some(ref batch) = batch_results {
-                if let Some(live_bytes) = batch.get(i)
-                    && live_bytes.len() == size
+            if batch_ok {
+                if let Some(Some((off, len))) = batch_spans.get(i).copied()
+                    && len == size
                 {
-                    val_bytes[..size].copy_from_slice(live_bytes);
+                    val_bytes[..size].copy_from_slice(&batch_buf[off..off + size]);
                 }
             } else if pid > 0 {
                 let _ = crate::kpm::read_memory(pid, m.address, &mut val_bytes[..size]);
@@ -592,7 +602,8 @@ impl ScanSession {
 ///   - path: UTF-8 bytes (path_len bytes)
 pub fn encode_regions_binary(regions: &[MemoryRegion]) -> Vec<u8> {
     let mut buf = Vec::with_capacity(4 + regions.len() * 40);
-    buf.extend_from_slice(&(regions.len() as u32).to_le_bytes());
+    let count = u32::try_from(regions.len()).unwrap_or(u32::MAX);
+    buf.extend_from_slice(&count.to_le_bytes());
     for r in regions {
         buf.extend_from_slice(&r.start.to_le_bytes());
         buf.extend_from_slice(&r.end.to_le_bytes());
@@ -631,9 +642,12 @@ pub fn encode_matches_page_binary(
     matches: &[ScanMatch],
 ) -> Vec<u8> {
     let mut buf = Vec::with_capacity(12 + matches.len() * 48);
-    buf.extend_from_slice(&(total_count as u32).to_le_bytes());
-    buf.extend_from_slice(&(offset as u32).to_le_bytes());
-    buf.extend_from_slice(&(matches.len() as u32).to_le_bytes());
+    let total_u32 = u32::try_from(total_count).unwrap_or(u32::MAX);
+    let offset_u32 = u32::try_from(offset).unwrap_or(u32::MAX);
+    let len_u32 = u32::try_from(matches.len()).unwrap_or(u32::MAX);
+    buf.extend_from_slice(&total_u32.to_le_bytes());
+    buf.extend_from_slice(&offset_u32.to_le_bytes());
+    buf.extend_from_slice(&len_u32.to_le_bytes());
     for m in matches {
         buf.extend_from_slice(&m.address.to_le_bytes());
         buf.extend_from_slice(&m.region_start.to_le_bytes());
@@ -793,91 +807,95 @@ pub fn value_str_to_bytes(value: &str, vtype: ValueType) -> Result<Vec<u8>, Stri
     }
 }
 
+#[inline(always)]
+pub(crate) fn read_le_i16(bytes: &[u8]) -> Option<i16> {
+    bytes.first_chunk::<2>().copied().map(i16::from_le_bytes)
+}
+
+#[inline(always)]
+pub(crate) fn read_le_u16(bytes: &[u8]) -> Option<u16> {
+    bytes.first_chunk::<2>().copied().map(u16::from_le_bytes)
+}
+
+#[inline(always)]
+pub(crate) fn read_le_i32(bytes: &[u8]) -> Option<i32> {
+    bytes.first_chunk::<4>().copied().map(i32::from_le_bytes)
+}
+
+#[inline(always)]
+pub(crate) fn read_le_u32(bytes: &[u8]) -> Option<u32> {
+    bytes.first_chunk::<4>().copied().map(u32::from_le_bytes)
+}
+
+#[inline(always)]
+pub(crate) fn read_le_i64(bytes: &[u8]) -> Option<i64> {
+    bytes.first_chunk::<8>().copied().map(i64::from_le_bytes)
+}
+
+#[inline(always)]
+pub(crate) fn read_le_u64(bytes: &[u8]) -> Option<u64> {
+    bytes.first_chunk::<8>().copied().map(u64::from_le_bytes)
+}
+
+#[inline(always)]
+pub(crate) fn read_le_f32(bytes: &[u8]) -> Option<f32> {
+    bytes.first_chunk::<4>().copied().map(f32::from_le_bytes)
+}
+
+#[inline(always)]
+pub(crate) fn read_le_f64(bytes: &[u8]) -> Option<f64> {
+    bytes.first_chunk::<8>().copied().map(f64::from_le_bytes)
+}
+
 #[inline]
 pub fn bytes_to_value_str(bytes: &[u8], vtype: ValueType) -> String {
-    if bytes.len() < vtype.size() {
-        return "0".to_string();
-    }
     match vtype {
-        ValueType::Byte => {
-            let v = bytes[0] as i8;
-            v.to_string()
-        }
-        ValueType::Short => {
-            let v = i16::from_le_bytes(bytes[..2].try_into().unwrap());
-            v.to_string()
-        }
-        ValueType::Int => {
-            let v = i32::from_le_bytes(bytes[..4].try_into().unwrap());
-            v.to_string()
-        }
-        ValueType::Long => {
-            let v = i64::from_le_bytes(bytes[..8].try_into().unwrap());
-            v.to_string()
-        }
-        ValueType::Float16 => {
-            let u = u16::from_le_bytes(bytes[..2].try_into().unwrap());
-            let v = f16_to_f32(u);
-            v.to_string()
-        }
-        ValueType::Float => {
-            let v = f32::from_le_bytes(bytes[..4].try_into().unwrap());
-            v.to_string()
-        }
-        ValueType::Double => {
-            let v = f64::from_le_bytes(bytes[..8].try_into().unwrap());
-            v.to_string()
-        }
+        ValueType::Byte => bytes
+            .first()
+            .map(|&b| (b as i8).to_string())
+            .unwrap_or_else(|| "0".to_string()),
+        ValueType::Short => read_le_i16(bytes)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "0".to_string()),
+        ValueType::Int => read_le_i32(bytes)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "0".to_string()),
+        ValueType::Long => read_le_i64(bytes)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "0".to_string()),
+        ValueType::Float16 => read_le_u16(bytes)
+            .map(|u| f16_to_f32(u).to_string())
+            .unwrap_or_else(|| "0".to_string()),
+        ValueType::Float => read_le_f32(bytes)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "0".to_string()),
+        ValueType::Double => read_le_f64(bytes)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "0".to_string()),
     }
 }
 
 #[inline(always)]
 pub fn bytes_to_raw_u64(bytes: &[u8], vtype: ValueType) -> u64 {
     match vtype {
-        ValueType::Byte => {
-            if !bytes.is_empty() {
-                bytes[0] as u64
-            } else {
-                0
-            }
-        }
-        ValueType::Short | ValueType::Float16 => {
-            if bytes.len() >= 2 {
-                u16::from_le_bytes(bytes[..2].try_into().unwrap()) as u64
-            } else {
-                0
-            }
-        }
-        ValueType::Int | ValueType::Float => {
-            if bytes.len() >= 4 {
-                u32::from_le_bytes(bytes[..4].try_into().unwrap()) as u64
-            } else {
-                0
-            }
-        }
-        ValueType::Long | ValueType::Double => {
-            if bytes.len() >= 8 {
-                u64::from_le_bytes(bytes[..8].try_into().unwrap())
-            } else {
-                0
-            }
-        }
+        ValueType::Byte => bytes.first().copied().unwrap_or(0) as u64,
+        ValueType::Short | ValueType::Float16 => read_le_u16(bytes).unwrap_or(0) as u64,
+        ValueType::Int | ValueType::Float => read_le_u32(bytes).unwrap_or(0) as u64,
+        ValueType::Long | ValueType::Double => read_le_u64(bytes).unwrap_or(0),
     }
 }
 
 #[inline(always)]
 pub fn compare_values(current: &[u8], target: &[u8], vtype: ValueType, op: ScanOperator) -> bool {
-    if current.len() < vtype.size() || (op != ScanOperator::Update && target.len() < vtype.size()) {
-        return false;
+    if op == ScanOperator::Update {
+        return current.len() >= vtype.size();
     }
     match vtype {
         ValueType::Byte => {
-            let c = current[0] as i8;
-            let t = if op == ScanOperator::Update {
-                0
-            } else {
-                target[0] as i8
+            let (Some(&c_raw), Some(&t_raw)) = (current.first(), target.first()) else {
+                return false;
             };
+            let (c, t) = (c_raw as i8, t_raw as i8);
             match op {
                 ScanOperator::Equal => c == t,
                 ScanOperator::NotEqual => c != t,
@@ -885,16 +903,12 @@ pub fn compare_values(current: &[u8], target: &[u8], vtype: ValueType, op: ScanO
                 ScanOperator::Less => c < t,
                 ScanOperator::GreaterEqual => c >= t,
                 ScanOperator::LessEqual => c <= t,
-                ScanOperator::Update => true,
                 _ => false,
             }
         }
         ValueType::Short => {
-            let c = i16::from_le_bytes(current[..2].try_into().unwrap());
-            let t = if op == ScanOperator::Update {
-                0
-            } else {
-                i16::from_le_bytes(target[..2].try_into().unwrap())
+            let (Some(c), Some(t)) = (read_le_i16(current), read_le_i16(target)) else {
+                return false;
             };
             match op {
                 ScanOperator::Equal => c == t,
@@ -903,16 +917,12 @@ pub fn compare_values(current: &[u8], target: &[u8], vtype: ValueType, op: ScanO
                 ScanOperator::Less => c < t,
                 ScanOperator::GreaterEqual => c >= t,
                 ScanOperator::LessEqual => c <= t,
-                ScanOperator::Update => true,
                 _ => false,
             }
         }
         ValueType::Int => {
-            let c = i32::from_le_bytes(current[..4].try_into().unwrap());
-            let t = if op == ScanOperator::Update {
-                0
-            } else {
-                i32::from_le_bytes(target[..4].try_into().unwrap())
+            let (Some(c), Some(t)) = (read_le_i32(current), read_le_i32(target)) else {
+                return false;
             };
             match op {
                 ScanOperator::Equal => c == t,
@@ -921,16 +931,12 @@ pub fn compare_values(current: &[u8], target: &[u8], vtype: ValueType, op: ScanO
                 ScanOperator::Less => c < t,
                 ScanOperator::GreaterEqual => c >= t,
                 ScanOperator::LessEqual => c <= t,
-                ScanOperator::Update => true,
                 _ => false,
             }
         }
         ValueType::Long => {
-            let c = i64::from_le_bytes(current[..8].try_into().unwrap());
-            let t = if op == ScanOperator::Update {
-                0
-            } else {
-                i64::from_le_bytes(target[..8].try_into().unwrap())
+            let (Some(c), Some(t)) = (read_le_i64(current), read_le_i64(target)) else {
+                return false;
             };
             match op {
                 ScanOperator::Equal => c == t,
@@ -939,19 +945,14 @@ pub fn compare_values(current: &[u8], target: &[u8], vtype: ValueType, op: ScanO
                 ScanOperator::Less => c < t,
                 ScanOperator::GreaterEqual => c >= t,
                 ScanOperator::LessEqual => c <= t,
-                ScanOperator::Update => true,
                 _ => false,
             }
         }
         ValueType::Float16 => {
-            let cu = u16::from_le_bytes(current[..2].try_into().unwrap());
-            let c = f16_to_f32(cu);
-            let tu = if op == ScanOperator::Update {
-                0
-            } else {
-                u16::from_le_bytes(target[..2].try_into().unwrap())
+            let (Some(cu), Some(tu)) = (read_le_u16(current), read_le_u16(target)) else {
+                return false;
             };
-            let t = f16_to_f32(tu);
+            let (c, t) = (f16_to_f32(cu), f16_to_f32(tu));
             let is_eq = cu == tu || (!c.is_nan() && !t.is_nan() && (c - t).abs() < 1e-4);
             match op {
                 ScanOperator::Equal => is_eq,
@@ -960,16 +961,12 @@ pub fn compare_values(current: &[u8], target: &[u8], vtype: ValueType, op: ScanO
                 ScanOperator::Less => c < t,
                 ScanOperator::GreaterEqual => c >= t,
                 ScanOperator::LessEqual => c <= t,
-                ScanOperator::Update => true,
                 _ => false,
             }
         }
         ValueType::Float => {
-            let c = f32::from_le_bytes(current[..4].try_into().unwrap());
-            let t = if op == ScanOperator::Update {
-                0.0
-            } else {
-                f32::from_le_bytes(target[..4].try_into().unwrap())
+            let (Some(c), Some(t)) = (read_le_f32(current), read_le_f32(target)) else {
+                return false;
             };
             let is_eq =
                 c.to_bits() == t.to_bits() || (!c.is_nan() && !t.is_nan() && (c - t).abs() < 1e-5);
@@ -980,16 +977,12 @@ pub fn compare_values(current: &[u8], target: &[u8], vtype: ValueType, op: ScanO
                 ScanOperator::Less => c < t,
                 ScanOperator::GreaterEqual => c >= t,
                 ScanOperator::LessEqual => c <= t,
-                ScanOperator::Update => true,
                 _ => false,
             }
         }
         ValueType::Double => {
-            let c = f64::from_le_bytes(current[..8].try_into().unwrap());
-            let t = if op == ScanOperator::Update {
-                0.0
-            } else {
-                f64::from_le_bytes(target[..8].try_into().unwrap())
+            let (Some(c), Some(t)) = (read_le_f64(current), read_le_f64(target)) else {
+                return false;
             };
             let is_eq =
                 c.to_bits() == t.to_bits() || (!c.is_nan() && !t.is_nan() && (c - t).abs() < 1e-9);
@@ -1000,7 +993,6 @@ pub fn compare_values(current: &[u8], target: &[u8], vtype: ValueType, op: ScanO
                 ScanOperator::Less => c < t,
                 ScanOperator::GreaterEqual => c >= t,
                 ScanOperator::LessEqual => c <= t,
-                ScanOperator::Update => true,
                 _ => false,
             }
         }
@@ -1015,20 +1007,16 @@ pub fn compare_relative_values(
     vtype: ValueType,
     op: ScanOperator,
 ) -> bool {
-    if current.len() < vtype.size() {
-        return false;
-    }
     let prev_bytes = prev_raw.to_le_bytes();
 
     match vtype {
         ValueType::Byte => {
-            let c = current[0] as i8;
-            let p = prev_bytes[0] as i8;
-            let delta = if target.is_empty() {
-                0
-            } else {
-                target[0] as i8
+            let Some(&c_raw) = current.first() else {
+                return false;
             };
+            let c = c_raw as i8;
+            let p = prev_bytes[0] as i8;
+            let delta = target.first().copied().unwrap_or(0) as i8;
             match op {
                 ScanOperator::Increased => c > p,
                 ScanOperator::Decreased => c < p,
@@ -1040,13 +1028,11 @@ pub fn compare_relative_values(
             }
         }
         ValueType::Short => {
-            let c = i16::from_le_bytes(current[..2].try_into().unwrap());
-            let p = i16::from_le_bytes(prev_bytes[..2].try_into().unwrap());
-            let delta = if target.len() < 2 {
-                0
-            } else {
-                i16::from_le_bytes(target[..2].try_into().unwrap())
+            let Some(c) = read_le_i16(current) else {
+                return false;
             };
+            let p = i16::from_le_bytes([prev_bytes[0], prev_bytes[1]]);
+            let delta = read_le_i16(target).unwrap_or(0);
             match op {
                 ScanOperator::Increased => c > p,
                 ScanOperator::Decreased => c < p,
@@ -1058,13 +1044,12 @@ pub fn compare_relative_values(
             }
         }
         ValueType::Int => {
-            let c = i32::from_le_bytes(current[..4].try_into().unwrap());
-            let p = i32::from_le_bytes(prev_bytes[..4].try_into().unwrap());
-            let delta = if target.len() < 4 {
-                0
-            } else {
-                i32::from_le_bytes(target[..4].try_into().unwrap())
+            let Some(c) = read_le_i32(current) else {
+                return false;
             };
+            let p =
+                i32::from_le_bytes([prev_bytes[0], prev_bytes[1], prev_bytes[2], prev_bytes[3]]);
+            let delta = read_le_i32(target).unwrap_or(0);
             match op {
                 ScanOperator::Increased => c > p,
                 ScanOperator::Decreased => c < p,
@@ -1076,13 +1061,11 @@ pub fn compare_relative_values(
             }
         }
         ValueType::Long => {
-            let c = i64::from_le_bytes(current[..8].try_into().unwrap());
-            let p = i64::from_le_bytes(prev_bytes[..8].try_into().unwrap());
-            let delta = if target.len() < 8 {
-                0
-            } else {
-                i64::from_le_bytes(target[..8].try_into().unwrap())
+            let Some(c) = read_le_i64(current) else {
+                return false;
             };
+            let p = i64::from_le_bytes(prev_bytes);
+            let delta = read_le_i64(target).unwrap_or(0);
             match op {
                 ScanOperator::Increased => c > p,
                 ScanOperator::Decreased => c < p,
@@ -1094,15 +1077,13 @@ pub fn compare_relative_values(
             }
         }
         ValueType::Float16 => {
-            let cu = u16::from_le_bytes(current[..2].try_into().unwrap());
-            let pu = u16::from_le_bytes(prev_bytes[..2].try_into().unwrap());
+            let Some(cu) = read_le_u16(current) else {
+                return false;
+            };
+            let pu = u16::from_le_bytes([prev_bytes[0], prev_bytes[1]]);
             let c = f16_to_f32(cu);
             let p = f16_to_f32(pu);
-            let delta = if target.len() < 2 {
-                0.0
-            } else {
-                f16_to_f32(u16::from_le_bytes(target[..2].try_into().unwrap()))
-            };
+            let delta = read_le_u16(target).map(f16_to_f32).unwrap_or(0.0);
             match op {
                 ScanOperator::Increased => c > p,
                 ScanOperator::Decreased => c < p,
@@ -1114,13 +1095,12 @@ pub fn compare_relative_values(
             }
         }
         ValueType::Float => {
-            let c = f32::from_le_bytes(current[..4].try_into().unwrap());
-            let p = f32::from_le_bytes(prev_bytes[..4].try_into().unwrap());
-            let delta = if target.len() < 4 {
-                0.0
-            } else {
-                f32::from_le_bytes(target[..4].try_into().unwrap())
+            let Some(c) = read_le_f32(current) else {
+                return false;
             };
+            let p =
+                f32::from_le_bytes([prev_bytes[0], prev_bytes[1], prev_bytes[2], prev_bytes[3]]);
+            let delta = read_le_f32(target).unwrap_or(0.0);
             match op {
                 ScanOperator::Increased => c > p,
                 ScanOperator::Decreased => c < p,
@@ -1132,13 +1112,11 @@ pub fn compare_relative_values(
             }
         }
         ValueType::Double => {
-            let c = f64::from_le_bytes(current[..8].try_into().unwrap());
-            let p = f64::from_le_bytes(prev_bytes[..8].try_into().unwrap());
-            let delta = if target.len() < 8 {
-                0.0
-            } else {
-                f64::from_le_bytes(target[..8].try_into().unwrap())
+            let Some(c) = read_le_f64(current) else {
+                return false;
             };
+            let p = f64::from_le_bytes(prev_bytes);
+            let delta = read_le_f64(target).unwrap_or(0.0);
             match op {
                 ScanOperator::Increased => c > p,
                 ScanOperator::Decreased => c < p,
@@ -1154,57 +1132,69 @@ pub fn compare_relative_values(
 
 #[inline(always)]
 pub fn value_in_range(current: &[u8], min: &[u8], max: &[u8], vtype: ValueType) -> bool {
-    let size = vtype.size();
-    if current.len() < size || min.len() < size || max.len() < size {
-        return false;
-    }
     match vtype {
         ValueType::Byte => {
-            let c = current[0] as i8;
-            let mn = min[0] as i8;
-            let mx = max[0] as i8;
+            let (Some(&c), Some(&mn), Some(&mx)) = (current.first(), min.first(), max.first())
+            else {
+                return false;
+            };
+            let (c, mn, mx) = (c as i8, mn as i8, mx as i8);
             c >= mn && c <= mx
         }
         ValueType::Short => {
-            let c = i16::from_le_bytes(current[..2].try_into().unwrap());
-            let mn = i16::from_le_bytes(min[..2].try_into().unwrap());
-            let mx = i16::from_le_bytes(max[..2].try_into().unwrap());
+            let (Some(c), Some(mn), Some(mx)) =
+                (read_le_i16(current), read_le_i16(min), read_le_i16(max))
+            else {
+                return false;
+            };
             c >= mn && c <= mx
         }
         ValueType::Int => {
-            let c = i32::from_le_bytes(current[..4].try_into().unwrap());
-            let mn = i32::from_le_bytes(min[..4].try_into().unwrap());
-            let mx = i32::from_le_bytes(max[..4].try_into().unwrap());
+            let (Some(c), Some(mn), Some(mx)) =
+                (read_le_i32(current), read_le_i32(min), read_le_i32(max))
+            else {
+                return false;
+            };
             c >= mn && c <= mx
         }
         ValueType::Long => {
-            let c = i64::from_le_bytes(current[..8].try_into().unwrap());
-            let mn = i64::from_le_bytes(min[..8].try_into().unwrap());
-            let mx = i64::from_le_bytes(max[..8].try_into().unwrap());
+            let (Some(c), Some(mn), Some(mx)) =
+                (read_le_i64(current), read_le_i64(min), read_le_i64(max))
+            else {
+                return false;
+            };
             c >= mn && c <= mx
         }
         ValueType::Float16 => {
-            let c = f16_to_f32(u16::from_le_bytes(current[..2].try_into().unwrap()));
-            let mn = f16_to_f32(u16::from_le_bytes(min[..2].try_into().unwrap()));
-            let mx = f16_to_f32(u16::from_le_bytes(max[..2].try_into().unwrap()));
+            let (Some(c), Some(mn), Some(mx)) =
+                (read_le_u16(current), read_le_u16(min), read_le_u16(max))
+            else {
+                return false;
+            };
+            let (c, mn, mx) = (f16_to_f32(c), f16_to_f32(mn), f16_to_f32(mx));
             c >= mn && c <= mx
         }
         ValueType::Float => {
-            let c = f32::from_le_bytes(current[..4].try_into().unwrap());
-            let mn = f32::from_le_bytes(min[..4].try_into().unwrap());
-            let mx = f32::from_le_bytes(max[..4].try_into().unwrap());
+            let (Some(c), Some(mn), Some(mx)) =
+                (read_le_f32(current), read_le_f32(min), read_le_f32(max))
+            else {
+                return false;
+            };
             c >= mn && c <= mx
         }
         ValueType::Double => {
-            let c = f64::from_le_bytes(current[..8].try_into().unwrap());
-            let mn = f64::from_le_bytes(min[..8].try_into().unwrap());
-            let mx = f64::from_le_bytes(max[..8].try_into().unwrap());
+            let (Some(c), Some(mn), Some(mx)) =
+                (read_le_f64(current), read_le_f64(min), read_le_f64(max))
+            else {
+                return false;
+            };
             c >= mn && c <= mx
         }
     }
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -1502,6 +1492,43 @@ mod tests {
             ScanOperator::from_str("unknown").unwrap(),
             ScanOperator::Unknown
         );
+        assert!(ScanOperator::from_str("grater").is_err());
+    }
+
+    #[test]
+    fn test_group_spec_typed_without_distance() {
+        let (items, dist) = parse_group_spec("f64:1.5; i64:6", ValueType::Int).unwrap();
+        assert_eq!(dist, 512);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].value_type, ValueType::Double);
+        assert_eq!(items[1].value_type, ValueType::Long);
+
+        let (items_uni, dist_uni) = parse_group_spec("100;200:256", ValueType::Int).unwrap();
+        assert_eq!(dist_uni, 256);
+        assert_eq!(items_uni.len(), 2);
+        assert_eq!(items_uni[0].value_type, ValueType::Int);
+        assert_eq!(items_uni[1].value_type, ValueType::Int);
+
+        let (items_no_dist, dist_default) = parse_group_spec("100;200", ValueType::Int).unwrap();
+        assert_eq!(dist_default, 512);
+        assert_eq!(items_no_dist.len(), 2);
+    }
+
+    #[test]
+    fn test_big_double_rejects_non_finite() {
+        assert!(BigDouble::parse("NaN").is_err());
+        assert!(BigDouble::parse("inf").is_err());
+        assert!(BigDouble::parse("-inf").is_err());
+    }
+
+    #[test]
+    fn test_f32_to_f16_round_to_nearest_even() {
+        // 0.1f32 rounds to 0x2E66 in IEEE 754 binary16 (truncation gave 0x2E65)
+        assert_eq!(f32_to_f16(0.1), 0x2E66);
+        assert_eq!(f32_to_f16(1.0 + 1.0 / 2048.0), 0x3C00); // exact tie rounds to even
+        assert_eq!(f32_to_f16(1.0 + 3.0 / 2048.0), 0x3C02); // exact tie rounds to even
+        assert_eq!(f32_to_f16(65504.0), 0x7BFF); // max finite f16
+        assert_eq!(f32_to_f16(65520.0), 0x7C00); // overflows to +inf
     }
 
     #[test]

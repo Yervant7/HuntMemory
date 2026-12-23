@@ -26,7 +26,10 @@
 //! - Memory session management and background freeze engine
 
 #![deny(unsafe_op_in_unsafe_fn)]
-#![allow(clippy::missing_safety_doc)]
+#![expect(
+    clippy::missing_safety_doc,
+    reason = "JNI entry points are called directly by the JVM according to the JNI specification"
+)]
 
 use jni::objects::{JByteArray, JClass, JObject, JString};
 use jni::refs::Global;
@@ -192,16 +195,16 @@ fn maps_options_from_flags(map_flags: i32, min_size: i64) -> maps::MapsOptions {
 fn get_target_regions_with_options(
     pid: u32,
     filter_types_str: &str,
-    custom: Option<String>,
+    custom: Option<&str>,
     map_flags: i32,
     min_size: i64,
 ) -> Result<Vec<MemoryRegion>, String> {
     let maps_opt = maps_options_from_flags(map_flags, min_size);
     let maps = maps::parse_maps(pid, &maps_opt)?;
-    let types_vec: Vec<String> = if filter_types_str.is_empty() {
+    let types_vec: Vec<&str> = if filter_types_str.is_empty() {
         Vec::new()
     } else {
-        filter_types_str.split(',').map(|s| s.to_string()).collect()
+        filter_types_str.split(',').collect()
     };
     Ok(maps::filter_regions(&maps, &types_vec, custom))
 }
@@ -256,6 +259,7 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeGet
     unowned_env: EnvUnowned,
     _class: JClass,
 ) -> jstring {
+    // SAFETY: `unowned_env` is a valid JNI environment pointer provided by the JVM for this call.
     let mut guard = unsafe { AttachGuard::from_unowned(unowned_env.as_raw()) };
     let env = guard.borrow_env_mut();
 
@@ -421,8 +425,13 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeTra
     pid: jint,
     addresses: jni::objects::JLongArray,
 ) -> jni::sys::jlongArray {
+    // SAFETY: `unowned_env` is a valid JNI environment pointer provided by the JVM for this call.
     let mut guard = unsafe { AttachGuard::from_unowned(unowned_env.as_raw()) };
     let env = guard.borrow_env_mut();
+
+    if addresses.is_null() {
+        return std::ptr::null_mut();
+    }
 
     let len = match addresses.len(env) {
         Ok(l) => l,
@@ -481,8 +490,13 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeGet
     pid: jint,
     module_name: JString,
 ) -> jlong {
+    // SAFETY: `unowned_env` is a valid JNI environment pointer provided by the JVM for this call.
     let mut guard = unsafe { AttachGuard::from_unowned(unowned_env.as_raw()) };
     let env = guard.borrow_env_mut();
+
+    if pid <= 0 {
+        return 0;
+    }
 
     let mod_str = match get_jni_string(env, &module_name) {
         Ok(s) => s,
@@ -508,8 +522,13 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeRes
     base_expr: JString,
     offsets_json: JString,
 ) -> jlong {
+    // SAFETY: `unowned_env` is a valid JNI environment pointer provided by the JVM for this call.
     let mut guard = unsafe { AttachGuard::from_unowned(unowned_env.as_raw()) };
     let env = guard.borrow_env_mut();
+
+    if pid <= 0 {
+        return 0;
+    }
 
     let base_str = match get_jni_string(env, &base_expr) {
         Ok(s) => s,
@@ -577,8 +596,13 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeRea
     address: jlong,
     value_type: JString,
 ) -> jstring {
+    // SAFETY: `unowned_env` is a valid JNI environment pointer provided by the JVM for this call.
     let mut guard = unsafe { AttachGuard::from_unowned(unowned_env.as_raw()) };
     let env = guard.borrow_env_mut();
+
+    if pid <= 0 {
+        return to_jstring(env, "");
+    }
 
     let vtype_str = match get_jni_string(env, &value_type) {
         Ok(s) => s,
@@ -605,28 +629,7 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeRea
             let mut buf = vec![0u8; size];
 
             match kpm::read_memory(pid as u32, address as u64, &mut buf) {
-                Ok(()) => match otype {
-                    ObscuredType::ObscuredInt => {
-                        let k = u32::from_le_bytes(buf[..4].try_into().unwrap());
-                        let v = u32::from_le_bytes(buf[4..8].try_into().unwrap());
-                        ((k ^ v) as i32).to_string()
-                    }
-                    ObscuredType::ObscuredFloat => {
-                        let k = u32::from_le_bytes(buf[..4].try_into().unwrap());
-                        let v = u32::from_le_bytes(buf[4..8].try_into().unwrap());
-                        f32::from_bits(k ^ v).to_string()
-                    }
-                    ObscuredType::ObscuredDouble => {
-                        let k = u64::from_le_bytes(buf[..8].try_into().unwrap());
-                        let v = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-                        f64::from_bits(k ^ v).to_string()
-                    }
-                    ObscuredType::ObscuredLong => {
-                        let k = u64::from_le_bytes(buf[..8].try_into().unwrap());
-                        let v = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-                        ((k ^ v) as i64).to_string()
-                    }
-                },
+                Ok(()) => decode_obscured_bytes(&buf, otype),
                 Err(e) => {
                     logger::error(
                         "HMemJni",
@@ -640,17 +643,7 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeRea
         {
             let mut buf = [0u8; 16];
             match kpm::read_memory(pid as u32, address as u64, &mut buf) {
-                Ok(()) => {
-                    let m = f64::from_le_bytes(buf[..8].try_into().unwrap());
-                    let exp32 = i32::from_le_bytes(buf[8..12].try_into().unwrap());
-                    let upper = u32::from_le_bytes(buf[12..16].try_into().unwrap());
-                    if upper == 0 && exp32 != 0 {
-                        format!("{m}e{exp32}")
-                    } else {
-                        let exp64 = i64::from_le_bytes(buf[8..16].try_into().unwrap());
-                        format!("{m}e{exp64}")
-                    }
-                }
+                Ok(()) => decode_big_double_bytes(&buf),
                 Err(e) => {
                     logger::error(
                         "HMemJni",
@@ -668,6 +661,56 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeRea
     to_jstring(env, &s)
 }
 
+fn decode_obscured_bytes(buf: &[u8], otype: ObscuredType) -> String {
+    match otype {
+        ObscuredType::ObscuredInt => {
+            if let (Some(k), Some(v)) = (read_le_u32(buf), buf.get(4..8).and_then(read_le_u32)) {
+                ((k ^ v) as i32).to_string()
+            } else {
+                String::new()
+            }
+        }
+        ObscuredType::ObscuredFloat => {
+            if let (Some(k), Some(v)) = (read_le_u32(buf), buf.get(4..8).and_then(read_le_u32)) {
+                f32::from_bits(k ^ v).to_string()
+            } else {
+                String::new()
+            }
+        }
+        ObscuredType::ObscuredDouble => {
+            if let (Some(k), Some(v)) = (read_le_u64(buf), buf.get(8..16).and_then(read_le_u64)) {
+                f64::from_bits(k ^ v).to_string()
+            } else {
+                String::new()
+            }
+        }
+        ObscuredType::ObscuredLong => {
+            if let (Some(k), Some(v)) = (read_le_u64(buf), buf.get(8..16).and_then(read_le_u64)) {
+                ((k ^ v) as i64).to_string()
+            } else {
+                String::new()
+            }
+        }
+    }
+}
+
+fn decode_big_double_bytes(buf: &[u8]) -> String {
+    let (Some(m), Some(exp32), Some(upper)) = (
+        read_le_f64(buf),
+        buf.get(8..12).and_then(read_le_i32),
+        buf.get(12..16).and_then(read_le_u32),
+    ) else {
+        return String::new();
+    };
+    if upper == 0 && exp32 != 0 {
+        format!("{m}e{exp32}")
+    } else if let Some(exp64) = buf.get(8..16).and_then(read_le_i64) {
+        format!("{m}e{exp64}")
+    } else {
+        String::new()
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeWriteMemory(
     unowned_env: EnvUnowned,
@@ -677,8 +720,13 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeWri
     value: JString,
     value_type: JString,
 ) -> jint {
+    // SAFETY: `unowned_env` is a valid JNI environment pointer provided by the JVM for this call.
     let mut guard = unsafe { AttachGuard::from_unowned(unowned_env.as_raw()) };
     let env = guard.borrow_env_mut();
+
+    if pid <= 0 {
+        return -1;
+    }
 
     let val_str = match get_jni_string(env, &value) {
         Ok(s) => s,
@@ -736,8 +784,13 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeWri
     value: JString,
     obscured_type: JString,
 ) -> jint {
+    // SAFETY: `unowned_env` is a valid JNI environment pointer provided by the JVM for this call.
     let mut guard = unsafe { AttachGuard::from_unowned(unowned_env.as_raw()) };
     let env = guard.borrow_env_mut();
+
+    if pid <= 0 {
+        return -1;
+    }
 
     let val_str = match get_jni_string(env, &value) {
         Ok(s) => s,
@@ -774,8 +827,13 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeWri
     address: jlong,
     value: JString,
 ) -> jint {
+    // SAFETY: `unowned_env` is a valid JNI environment pointer provided by the JVM for this call.
     let mut guard = unsafe { AttachGuard::from_unowned(unowned_env.as_raw()) };
     let env = guard.borrow_env_mut();
+
+    if pid <= 0 {
+        return -1;
+    }
 
     let val_str = match get_jni_string(env, &value) {
         Ok(s) => s,
@@ -802,10 +860,11 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeBat
     pid: jint,
     payload: JByteArray,
 ) -> jint {
+    // SAFETY: `unowned_env` is a valid JNI environment pointer provided by the JVM for this call.
     let mut guard = unsafe { AttachGuard::from_unowned(unowned_env.as_raw()) };
     let env = guard.borrow_env_mut();
 
-    if payload.is_null() {
+    if pid <= 0 || payload.is_null() {
         return 0;
     }
 
@@ -842,8 +901,13 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeFre
     value: JString,
     value_type: JString,
 ) -> jint {
+    // SAFETY: `unowned_env` is a valid JNI environment pointer provided by the JVM for this call.
     let mut guard = unsafe { AttachGuard::from_unowned(unowned_env.as_raw()) };
     let env = guard.borrow_env_mut();
+
+    if pid <= 0 {
+        return -1;
+    }
 
     let val_str = match get_jni_string(env, &value) {
         Ok(s) => s,
@@ -910,6 +974,201 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeIsA
     } else {
         JNI_FALSE
     }
+}
+
+/// Checks whether a target PID exists using `kill(pid, 0)` inside the UID 0 daemon
+/// (zero `/proc` file descriptors and zero shell spawns).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeIsProcessAlive(
+    _unowned_env: EnvUnowned,
+    _class: JClass,
+    pid: jint,
+) -> jboolean {
+    let res = catch_unwind(move || -> bool {
+        if pid <= 0 {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            // SAFETY: signal 0 performs only an existence/permission check without delivering a signal.
+            let ret = unsafe { libc::kill(pid, 0) };
+            if ret == 0 {
+                true
+            } else {
+                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                err == libc::EPERM
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            false
+        }
+    });
+    if res.unwrap_or(false) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+fn batch_read_type_size(type_code: u8) -> Option<usize> {
+    match type_code {
+        0 => Some(ValueType::Byte.size()),
+        1 => Some(ValueType::Short.size()),
+        2 => Some(ValueType::Int.size()),
+        3 => Some(ValueType::Long.size()),
+        4 => Some(ValueType::Float.size()),
+        5 => Some(ValueType::Double.size()),
+        6 => Some(ValueType::Float16.size()),
+        7 => Some(ObscuredType::ObscuredInt.size()),
+        8 => Some(ObscuredType::ObscuredFloat.size()),
+        9 => Some(ObscuredType::ObscuredDouble.size()),
+        10 => Some(ObscuredType::ObscuredLong.size()),
+        11 => Some(16), // BigDouble (16-byte buffer supports both 12B and 16B layouts)
+        _ => None,
+    }
+}
+
+fn decode_batch_read_value(raw: &[u8], type_code: u8) -> String {
+    match type_code {
+        0 => bytes_to_value_str(raw, ValueType::Byte),
+        1 => bytes_to_value_str(raw, ValueType::Short),
+        2 => bytes_to_value_str(raw, ValueType::Int),
+        3 => bytes_to_value_str(raw, ValueType::Long),
+        4 => bytes_to_value_str(raw, ValueType::Float),
+        5 => bytes_to_value_str(raw, ValueType::Double),
+        6 => bytes_to_value_str(raw, ValueType::Float16),
+        7 if raw.len() >= 8 => decode_obscured_bytes(raw, ObscuredType::ObscuredInt),
+        8 if raw.len() >= 8 => decode_obscured_bytes(raw, ObscuredType::ObscuredFloat),
+        9 if raw.len() >= 16 => decode_obscured_bytes(raw, ObscuredType::ObscuredDouble),
+        10 if raw.len() >= 16 => decode_obscured_bytes(raw, ObscuredType::ObscuredLong),
+        11 if raw.len() >= 16 => decode_big_double_bytes(raw),
+        _ => String::new(),
+    }
+}
+
+/// Batch reads typed memory values and freeze flags in a single JNI/Binder transaction.
+///
+/// Request (LE):  `[u32 count]` + `count * ([u64 addr], [u8 type_code])`
+/// Response (LE): `[u8 status (0=ok, 1=process_dead)]` + `[u32 count]` +
+///                `count * ([u8 flags (bit0=read_ok, bit1=frozen)], [u8 val_len], [utf8 val_bytes])`
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeBatchReadWithFreezeBinary(
+    unowned_env: EnvUnowned,
+    _class: JClass,
+    pid: jint,
+    payload: JByteArray,
+) -> jbyteArray {
+    // SAFETY: `unowned_env` is a valid JNI environment pointer provided by the JVM for this call.
+    let mut guard = unsafe { AttachGuard::from_unowned(unowned_env.as_raw()) };
+    let env = guard.borrow_env_mut();
+
+    if payload.is_null() {
+        return to_jbyte_array(env, &[0u8, 0, 0, 0, 0]);
+    }
+
+    let payload_vec = match env.convert_byte_array(&payload) {
+        Ok(v) => v,
+        Err(_) => return std::ptr::null_mut(),
+    };
+
+    let res = catch_unwind(move || -> Vec<u8> {
+        if pid <= 0 {
+            return vec![1u8, 0, 0, 0, 0];
+        }
+        let Some(count_u32) = read_le_u32(&payload_vec) else {
+            return vec![0u8, 0, 0, 0, 0];
+        };
+
+        let pid_u32 = pid as u32;
+        let count = count_u32 as usize;
+        let mut offset = 4usize;
+        let mut items: Vec<(u64, u8, usize)> = Vec::with_capacity(count.min(4096));
+        let mut addrs: Vec<u64> = Vec::with_capacity(count.min(4096));
+        let mut reqs: Vec<(u64, usize)> = Vec::with_capacity(count.min(4096));
+
+        for _ in 0..count {
+            if offset + 9 > payload_vec.len() {
+                break;
+            }
+            let Some(addr) = read_le_u64(&payload_vec[offset..offset + 8]) else {
+                break;
+            };
+            let type_code = payload_vec[offset + 8];
+            offset += 9;
+            let sz = batch_read_type_size(type_code).unwrap_or(0);
+            items.push((addr, type_code, sz));
+            addrs.push(addr);
+            reqs.push((addr, sz.max(1)));
+        }
+
+        if items.is_empty() {
+            return vec![0u8, 0, 0, 0, 0];
+        }
+
+        let frozen_flags = editor::get_freeze_engine().frozen_flags_batch(pid_u32, &addrs);
+        let mut batch_buf = kpm::AlignedHeapBuf::new(0);
+        let mut batch_spans: Vec<Option<(usize, usize)>> = Vec::with_capacity(items.len());
+
+        let batch_result = kpm::read_batch_into(pid_u32, &reqs, &mut batch_buf, &mut batch_spans);
+        if let Err(kpm::KpmError::ProcessDead { .. }) = batch_result {
+            return vec![1u8, 0, 0, 0, 0];
+        }
+        let batch_ok = batch_result.is_ok();
+
+        let mut out = Vec::with_capacity(5 + items.len() * 16);
+        out.push(0u8); // status = OK
+        out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+
+        let mut fallback_buf = [0u8; 16];
+        for (i, &(addr, type_code, sz)) in items.iter().enumerate() {
+            let is_frozen = frozen_flags.get(i).copied().unwrap_or(false);
+            let val_str = if sz == 0 {
+                None
+            } else if batch_ok {
+                if let Some(Some((off, len))) = batch_spans.get(i).copied()
+                    && len >= sz
+                {
+                    Some(decode_batch_read_value(
+                        &batch_buf[off..off + sz],
+                        type_code,
+                    ))
+                } else {
+                    None
+                }
+            } else if sz <= fallback_buf.len()
+                && kpm::read_memory(pid_u32, addr, &mut fallback_buf[..sz]).is_ok()
+            {
+                Some(decode_batch_read_value(&fallback_buf[..sz], type_code))
+            } else {
+                None
+            };
+
+            let mut flags = 0u8;
+            if val_str.is_some() {
+                flags |= 1 << 0;
+            }
+            if is_frozen {
+                flags |= 1 << 1;
+            }
+            out.push(flags);
+
+            if let Some(s) = val_str {
+                let bytes = s.as_bytes();
+                let len = bytes.len().min(u8::MAX as usize);
+                out.push(len as u8);
+                out.extend_from_slice(&bytes[..len]);
+            } else {
+                out.push(0u8);
+            }
+        }
+
+        out
+    });
+
+    let bytes = res.unwrap_or_else(|_| vec![0u8, 0, 0, 0, 0]);
+    to_jbyte_array(env, &bytes)
 }
 
 struct JniAidlUiBridge {
@@ -1176,8 +1435,16 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeRun
     script_str: JString,
     callback_obj: JObject,
 ) -> jstring {
+    // SAFETY: `unowned_env` is a valid JNI environment pointer provided by the JVM for this call.
     let mut guard = unsafe { AttachGuard::from_unowned(unowned_env.as_raw()) };
     let env = guard.borrow_env_mut();
+
+    if pid <= 0 {
+        return to_jstring(
+            env,
+            "{\"success\":false,\"output\":\"\",\"error\":\"Invalid PID\",\"result\":null}",
+        );
+    }
 
     let vm_opt = env.get_java_vm().ok();
     let global_callback = if !callback_obj.is_null() {
@@ -1261,8 +1528,13 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeGet
     filter_types: JString,
     custom: JString,
 ) -> jbyteArray {
+    // SAFETY: `unowned_env` is a valid JNI environment pointer provided by the JVM for this call.
     let mut guard = unsafe { AttachGuard::from_unowned(unowned_env.as_raw()) };
     let env = guard.borrow_env_mut();
+
+    if pid <= 0 {
+        return to_jbyte_array(env, &[]);
+    }
 
     let filter_types_str = match get_jni_string(env, &filter_types) {
         Ok(s) => s,
@@ -1274,18 +1546,18 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeGet
         require_read,
         require_write,
         include_swapped,
-        min_size: min_size as u64,
+        min_size: min_size.max(0) as u64,
         merge_adjacent: true,
     };
 
     let res = catch_unwind(move || match maps::parse_maps(pid as u32, &maps_opt) {
         Ok(maps) => {
-            let types_vec: Vec<String> = if filter_types_str.is_empty() {
+            let types_vec: Vec<&str> = if filter_types_str.is_empty() {
                 Vec::new()
             } else {
-                filter_types_str.split(',').map(|s| s.to_string()).collect()
+                filter_types_str.split(',').collect()
             };
-            let regions = maps::filter_regions(&maps, &types_vec, custom_str);
+            let regions = maps::filter_regions(&maps, &types_vec, custom_str.as_deref());
             encode_regions_binary(&regions)
         }
         Err(e) => {
@@ -1304,6 +1576,7 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeGet
     _class: JClass,
     session_id: JString,
 ) -> jint {
+    // SAFETY: `unowned_env` is a valid JNI environment pointer provided by the JVM for this call.
     let mut guard = unsafe { AttachGuard::from_unowned(unowned_env.as_raw()) };
     let env = guard.borrow_env_mut();
 
@@ -1329,6 +1602,7 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeGet
     offset: jint,
     limit: jint,
 ) -> jbyteArray {
+    // SAFETY: `unowned_env` is a valid JNI environment pointer provided by the JVM for this call.
     let mut guard = unsafe { AttachGuard::from_unowned(unowned_env.as_raw()) };
     let env = guard.borrow_env_mut();
 
@@ -1401,8 +1675,13 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeSca
     map_flags: jint,
     min_size: jlong,
 ) -> jint {
+    // SAFETY: `unowned_env` is a valid JNI environment pointer provided by the JVM for this call.
     let mut guard = unsafe { AttachGuard::from_unowned(unowned_env.as_raw()) };
     let env = guard.borrow_env_mut();
+
+    if pid <= 0 {
+        return -1;
+    }
 
     let sid_str = match get_jni_string(env, &session_id) {
         Ok(s) => s,
@@ -1434,11 +1713,24 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeSca
                 return -1;
             }
         };
-        let op = ScanOperator::from_str(&op_str).unwrap_or(ScanOperator::Equal);
+        let op = if op_str.trim().is_empty() {
+            ScanOperator::Equal
+        } else {
+            match ScanOperator::from_str(&op_str) {
+                Ok(op) => op,
+                Err(e) => {
+                    logger::error(
+                        "HMemJni",
+                        &format!("nativeScanMemoryFast invalid operator: {e}"),
+                    );
+                    return -1;
+                }
+            }
+        };
         let regions = match get_target_regions_with_options(
             pid as u32,
             &filter_str,
-            custom_str,
+            custom_str.as_deref(),
             map_flags,
             min_size,
         ) {
@@ -1488,8 +1780,13 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeSca
     map_flags: jint,
     min_size: jlong,
 ) -> jint {
+    // SAFETY: `unowned_env` is a valid JNI environment pointer provided by the JVM for this call.
     let mut guard = unsafe { AttachGuard::from_unowned(unowned_env.as_raw()) };
     let env = guard.borrow_env_mut();
+
+    if pid <= 0 {
+        return -1;
+    }
 
     let sid_str = match get_jni_string(env, &session_id) {
         Ok(s) => s,
@@ -1518,7 +1815,7 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeSca
         let regions = match get_target_regions_with_options(
             pid as u32,
             &filter_str,
-            custom_str,
+            custom_str.as_deref(),
             map_flags,
             min_size,
         ) {
@@ -1557,8 +1854,13 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeSca
     map_flags: jint,
     min_size: jlong,
 ) -> jint {
+    // SAFETY: `unowned_env` is a valid JNI environment pointer provided by the JVM for this call.
     let mut guard = unsafe { AttachGuard::from_unowned(unowned_env.as_raw()) };
     let env = guard.borrow_env_mut();
+
+    if pid <= 0 {
+        return -1;
+    }
 
     let sid_str = match get_jni_string(env, &session_id) {
         Ok(s) => s,
@@ -1583,7 +1885,7 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeSca
         let regions = match get_target_regions_with_options(
             pid as u32,
             &filter_str,
-            custom_str,
+            custom_str.as_deref(),
             map_flags,
             min_size,
         ) {
@@ -1616,8 +1918,13 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeSca
     map_flags: jint,
     min_size: jlong,
 ) -> jint {
+    // SAFETY: `unowned_env` is a valid JNI environment pointer provided by the JVM for this call.
     let mut guard = unsafe { AttachGuard::from_unowned(unowned_env.as_raw()) };
     let env = guard.borrow_env_mut();
+
+    if pid <= 0 {
+        return -1;
+    }
 
     let sid_str = match get_jni_string(env, &session_id) {
         Ok(s) => s,
@@ -1642,7 +1949,7 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeSca
         let regions = match get_target_regions_with_options(
             pid as u32,
             &filter_str,
-            custom_str,
+            custom_str.as_deref(),
             map_flags,
             min_size,
         ) {
@@ -1674,8 +1981,13 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeSca
     map_flags: jint,
     min_size: jlong,
 ) -> jint {
+    // SAFETY: `unowned_env` is a valid JNI environment pointer provided by the JVM for this call.
     let mut guard = unsafe { AttachGuard::from_unowned(unowned_env.as_raw()) };
     let env = guard.borrow_env_mut();
+
+    if pid <= 0 {
+        return -1;
+    }
 
     let sid_str = match get_jni_string(env, &session_id) {
         Ok(s) => s,
@@ -1692,7 +2004,7 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeSca
         let regions = match get_target_regions_with_options(
             pid as u32,
             &filter_str,
-            custom_str,
+            custom_str.as_deref(),
             map_flags,
             min_size,
         ) {
@@ -1720,8 +2032,13 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeFil
     target_value: JString,
     operator: JString,
 ) -> jint {
+    // SAFETY: `unowned_env` is a valid JNI environment pointer provided by the JVM for this call.
     let mut guard = unsafe { AttachGuard::from_unowned(unowned_env.as_raw()) };
     let env = guard.borrow_env_mut();
+
+    if pid <= 0 {
+        return -1;
+    }
 
     let sid_str = match get_jni_string(env, &session_id) {
         Ok(s) => s,
@@ -1743,7 +2060,20 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeFil
         if session.matches.is_empty() {
             return 0;
         }
-        let op = ScanOperator::from_str(&op_str).unwrap_or(ScanOperator::Equal);
+        let op = if op_str.trim().is_empty() {
+            ScanOperator::Equal
+        } else {
+            match ScanOperator::from_str(&op_str) {
+                Ok(op) => op,
+                Err(e) => {
+                    logger::error(
+                        "HMemJni",
+                        &format!("nativeFilterMatchesFast invalid operator: {e}"),
+                    );
+                    return -1;
+                }
+            }
+        };
         if ensure_kpm().is_err() {
             return -1;
         }
@@ -1768,8 +2098,13 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeFil
     min_value: JString,
     max_value: JString,
 ) -> jint {
+    // SAFETY: `unowned_env` is a valid JNI environment pointer provided by the JVM for this call.
     let mut guard = unsafe { AttachGuard::from_unowned(unowned_env.as_raw()) };
     let env = guard.borrow_env_mut();
+
+    if pid <= 0 {
+        return -1;
+    }
 
     let sid_str = match get_jni_string(env, &session_id) {
         Ok(s) => s,
@@ -1812,8 +2147,13 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeFil
     target_value: JString,
     obscured_type: JString,
 ) -> jint {
+    // SAFETY: `unowned_env` is a valid JNI environment pointer provided by the JVM for this call.
     let mut guard = unsafe { AttachGuard::from_unowned(unowned_env.as_raw()) };
     let env = guard.borrow_env_mut();
+
+    if pid <= 0 {
+        return -1;
+    }
 
     let sid_str = match get_jni_string(env, &session_id) {
         Ok(s) => s,
@@ -1859,8 +2199,13 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeFil
     session_id: JString,
     target_value: JString,
 ) -> jint {
+    // SAFETY: `unowned_env` is a valid JNI environment pointer provided by the JVM for this call.
     let mut guard = unsafe { AttachGuard::from_unowned(unowned_env.as_raw()) };
     let env = guard.borrow_env_mut();
+
+    if pid <= 0 {
+        return -1;
+    }
 
     let sid_str = match get_jni_string(env, &session_id) {
         Ok(s) => s,
@@ -2105,6 +2450,10 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeCop
         Err(_) => return -1,
     };
 
+    if addresses.is_null() {
+        return -1;
+    }
+
     let len = match addresses.len(env) {
         Ok(l) => l,
         Err(_) => return -1,
@@ -2186,6 +2535,7 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeCop
                 });
             }
 
+            scanner::sort_and_dedup_matches(&mut merged_matches);
             let merged = ScanSession {
                 regions: merged_regions,
                 matches: merged_matches,
@@ -2200,6 +2550,7 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeCop
                     dedup_matches.push(m);
                 }
             }
+            scanner::sort_and_dedup_matches(&mut dedup_matches);
             let new_session = ScanSession {
                 regions: src_session.regions.clone(),
                 matches: dedup_matches,
@@ -2213,6 +2564,7 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeCop
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

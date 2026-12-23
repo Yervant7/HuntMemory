@@ -663,6 +663,55 @@ const _: () = assert!(std::mem::offset_of!(HmkpmFsnotifyCtl, hooked) == 16);
 const _: () = assert!(std::mem::offset_of!(HmkpmFsnotifyCtl, flags) == 20);
 const _: () = assert!(std::mem::offset_of!(HmkpmFsnotifyCtl, uids) == 24);
 
+/// Validates and converts a nonzero process ID into the signed ABI `i32` field.
+#[inline]
+pub(crate) fn pid_to_i32(pid: u32) -> Result<i32, String> {
+    if pid == 0 {
+        return Err("PID cannot be 0".to_string());
+    }
+    i32::try_from(pid).map_err(|_| format!("PID {pid} exceeds i32::MAX"))
+}
+
+/// Computes `header_bytes + count * entry_bytes + extra_bytes` with overflow checks.
+#[inline]
+fn checked_buf_len(
+    header_bytes: usize,
+    count: usize,
+    entry_bytes: usize,
+    extra_bytes: usize,
+) -> Result<usize, String> {
+    let entries = count
+        .checked_mul(entry_bytes)
+        .ok_or_else(|| "Buffer entries size overflow".to_string())?;
+    header_bytes
+        .checked_add(entries)
+        .and_then(|v| v.checked_add(extra_bytes))
+        .ok_or_else(|| "Buffer total size overflow".to_string())
+}
+
+/// Extracts byte spans from kernel-populated batch read entries using each entry's actual length.
+#[inline]
+fn collect_batch_read_spans(
+    requests: &[(u64, usize)],
+    actual_sizes: &[u64],
+    data_start: usize,
+    out_spans: &mut Vec<Option<(usize, usize)>>,
+) {
+    out_spans.clear();
+    out_spans.reserve(requests.len());
+    let mut current_data_off = data_start;
+    for (req, &raw_actual) in requests.iter().zip(actual_sizes.iter()) {
+        let req_size = req.1;
+        let actual_size = usize::try_from(raw_actual).unwrap_or(usize::MAX);
+        if actual_size > 0 && actual_size <= req_size {
+            out_spans.push(Some((current_data_off, actual_size)));
+        } else {
+            out_spans.push(None);
+        }
+        current_data_off = current_data_off.saturating_add(req_size);
+    }
+}
+
 /// Stack buffer with strict 8-byte alignment to prevent unaligned memory access penalties in the kernel.
 #[repr(C, align(8))]
 struct AlignedStackBuf<const N: usize> {
@@ -677,19 +726,30 @@ impl<const N: usize> AlignedStackBuf<N> {
 }
 
 /// Heap buffer with guaranteed 8-byte alignment to prevent unaligned access UB and trap instructions.
-struct AlignedHeapBuf {
+pub(crate) struct AlignedHeapBuf {
     data: Vec<u64>,
     len: usize,
 }
 
 impl AlignedHeapBuf {
     #[inline]
-    fn new(size_bytes: usize) -> Self {
+    pub(crate) fn new(size_bytes: usize) -> Self {
         let u64_count = size_bytes.div_ceil(8);
         Self {
             data: vec![0u64; u64_count],
             len: size_bytes,
         }
+    }
+
+    /// Ensures the backing buffer holds at least `size_bytes`, preserving existing allocation
+    /// capacity across calls to eliminate per-cycle heap churn on hot paths.
+    #[inline]
+    pub(crate) fn ensure_len(&mut self, size_bytes: usize) {
+        let u64_count = size_bytes.div_ceil(8);
+        if self.data.len() < u64_count {
+            self.data.resize(u64_count, 0u64);
+        }
+        self.len = size_bytes;
     }
 
     #[inline]
@@ -748,6 +808,19 @@ impl From<KpmError> for String {
     }
 }
 
+/// Classifies a read syscall errno into a structured `KpmError`.
+#[inline]
+pub(crate) fn classify_read_errno(pid: u32, raw_errno: i32, context: String) -> KpmError {
+    if raw_errno == libc::ESRCH || raw_errno == 3 {
+        KpmError::ProcessDead {
+            pid,
+            message: format!("Target process pid={pid} no longer exists ({context})"),
+        }
+    } else {
+        KpmError::Io(context)
+    }
+}
+
 /// Classifies a write syscall errno into a structured `KpmError`.
 #[inline]
 pub(crate) fn classify_write_errno(pid: u32, raw_errno: i32, context: String) -> KpmError {
@@ -791,16 +864,14 @@ impl KpmReadBuffer {
         if size == 0 {
             return Ok(&[]);
         }
-        if pid == 0 {
-            return Err("PID cannot be 0".to_string());
-        }
+        let pid_i32 = pid_to_i32(pid)?;
         if size > HMKPM_MAX_SINGLE_SIZE {
             return Err(format!(
                 "Read size {size} exceeds max single size {HMKPM_MAX_SINGLE_SIZE}"
             ));
         }
 
-        let total_len = HMKPM_REQ_SIZE + size;
+        let total_len = checked_buf_len(HMKPM_REQ_SIZE, 0, 0, size)?;
         if size > self.max_payload {
             self.buf = AlignedHeapBuf::new(total_len);
             self.max_payload = size;
@@ -812,7 +883,7 @@ impl KpmReadBuffer {
             std::ptr::write(
                 req_ptr,
                 HmkpmReq {
-                    pid: pid as i32,
+                    pid: pid_i32,
                     _pad: 0,
                     addr,
                     size: size as u64,
@@ -842,12 +913,19 @@ pub fn invalidate_version_cache() {
 }
 
 /// Validates the magic response, ABI struct size, and pinned v3.1.0 version metadata.
-pub(crate) fn validate_version_info(ret: i64, info: &HmkpmVersionInfo) -> Result<(), String> {
+pub(crate) fn validate_version_info(
+    ret: i64,
+    info: &HmkpmVersionInfo,
+    raw_errno: Option<i32>,
+) -> Result<(), String> {
     let magic_low = (ret as u64) & 0x00FF_FFFF_FFFF;
     if ret < 0 || magic_low != HMKPM_MAGIC {
+        let errno_suffix = match raw_errno {
+            Some(code) => format!("{}", std::io::Error::from_raw_os_error(code)),
+            None => "unknown".to_string(),
+        };
         return Err(format!(
-            "HMKPM not available (syscall ret={ret}, errno={})",
-            std::io::Error::last_os_error()
+            "HMKPM not available (syscall ret={ret}, errno={errno_suffix})"
         ));
     }
 
@@ -883,8 +961,9 @@ fn probe_version_uncached() -> Result<HmkpmVersionInfo, String> {
 
     // SAFETY: info_ptr points to a stack-allocated HmkpmVersionInfo struct of exactly HMKPM_VERSION_INFO_SIZE bytes.
     let ret = unsafe { kpm_syscall(HMKPM_MAGIC, info_ptr, HMKPM_VERSION_INFO_SIZE as u64) };
+    let raw_errno = std::io::Error::last_os_error().raw_os_error();
 
-    validate_version_info(ret, &info)?;
+    validate_version_info(ret, &info, raw_errno)?;
 
     logger::info(
         "HMKPM",
@@ -978,9 +1057,7 @@ pub fn read_memory(pid: u32, addr: u64, buf: &mut [u8]) -> Result<(), String> {
         return Ok(());
     }
 
-    if pid == 0 {
-        return Err("PID cannot be 0".to_string());
-    }
+    let pid_i32 = pid_to_i32(pid)?;
 
     if size > HMKPM_MAX_SINGLE_SIZE {
         return Err(format!(
@@ -988,7 +1065,7 @@ pub fn read_memory(pid: u32, addr: u64, buf: &mut [u8]) -> Result<(), String> {
         ));
     }
 
-    let total_len = HMKPM_REQ_SIZE + size;
+    let total_len = checked_buf_len(HMKPM_REQ_SIZE, 0, 0, size)?;
 
     // Small reads optimization (<= 256 bytes): uses 8-byte aligned stack buffer without extra allocations
     if size <= 256 {
@@ -1000,7 +1077,7 @@ pub fn read_memory(pid: u32, addr: u64, buf: &mut [u8]) -> Result<(), String> {
             std::ptr::write(
                 req_ptr,
                 HmkpmReq {
-                    pid: pid as i32,
+                    pid: pid_i32,
                     _pad: 0,
                     addr,
                     size: size as u64,
@@ -1036,7 +1113,7 @@ pub fn read_memory(pid: u32, addr: u64, buf: &mut [u8]) -> Result<(), String> {
         std::ptr::write(
             req_ptr,
             HmkpmReq {
-                pid: pid as i32,
+                pid: pid_i32,
                 _pad: 0,
                 addr,
                 size: size as u64,
@@ -1066,9 +1143,7 @@ pub fn write_memory_checked(pid: u32, addr: u64, data: &[u8]) -> Result<(), KpmE
         return Ok(());
     }
 
-    if pid == 0 {
-        return Err(KpmError::Io("PID cannot be 0".to_string()));
-    }
+    let pid_i32 = pid_to_i32(pid).map_err(KpmError::Io)?;
 
     if size > HMKPM_MAX_SINGLE_SIZE {
         return Err(KpmError::Io(format!(
@@ -1076,7 +1151,7 @@ pub fn write_memory_checked(pid: u32, addr: u64, data: &[u8]) -> Result<(), KpmE
         )));
     }
 
-    let total_len = HMKPM_REQ_SIZE + size;
+    let total_len = checked_buf_len(HMKPM_REQ_SIZE, 0, 0, size).map_err(KpmError::Io)?;
 
     // Small writes optimization (<= 256 bytes): uses 8-byte aligned stack buffer without heap allocation
     if size <= 256 {
@@ -1088,7 +1163,7 @@ pub fn write_memory_checked(pid: u32, addr: u64, data: &[u8]) -> Result<(), KpmE
             std::ptr::write(
                 req_ptr,
                 HmkpmReq {
-                    pid: pid as i32,
+                    pid: pid_i32,
                     _pad: 0,
                     addr,
                     size: size as u64,
@@ -1129,7 +1204,7 @@ pub fn write_memory_checked(pid: u32, addr: u64, data: &[u8]) -> Result<(), KpmE
         std::ptr::write(
             req_ptr,
             HmkpmReq {
-                pid: pid as i32,
+                pid: pid_i32,
                 _pad: 0,
                 addr,
                 size: size as u64,
@@ -1161,55 +1236,72 @@ pub fn write_memory(pid: u32, addr: u64, data: &[u8]) -> Result<(), String> {
     write_memory_checked(pid, addr, data).map_err(String::from)
 }
 
-/// Executes batch reads across multiple addresses in a single kernel syscall.
-/// Returns a vector with the read buffers.
-#[allow(dead_code)]
-pub fn read_batch(pid: u32, requests: &[(u64, usize)]) -> Result<Vec<Vec<u8>>, String> {
+/// Executes batch reads into a reusable aligned buffer, writing `(byte_offset, byte_len)` spans
+/// into `out_spans` (or `None` when an individual read failed/returned a partial length).
+///
+/// Avoiding per-entry `Vec<u8>` allocations keeps hot polling and page-refresh paths low-churn.
+pub(crate) fn read_batch_into(
+    pid: u32,
+    requests: &[(u64, usize)],
+    buf: &mut AlignedHeapBuf,
+    out_spans: &mut Vec<Option<(usize, usize)>>,
+) -> Result<(), KpmError> {
+    out_spans.clear();
     if requests.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
 
+    let pid_i32 = pid_to_i32(pid).map_err(KpmError::Io)?;
+
     if requests.len() > HMKPM_MAX_BATCH_ENTRIES {
-        return Err(format!(
+        return Err(KpmError::Io(format!(
             "Batch count {} exceeds max entries {}",
             requests.len(),
             HMKPM_MAX_BATCH_ENTRIES
-        ));
+        )));
     }
 
     let mut data_total = 0usize;
     for &(_, sz) in requests {
         if sz > HMKPM_MAX_ENTRY_SIZE {
-            return Err(format!(
+            return Err(KpmError::Io(format!(
                 "Batch entry size {sz} exceeds max entry size {HMKPM_MAX_ENTRY_SIZE}"
-            ));
+            )));
         }
         data_total = data_total
             .checked_add(sz)
-            .ok_or_else(|| "Batch data total size overflow".to_string())?;
+            .ok_or_else(|| KpmError::Io("Batch data total size overflow".to_string()))?;
     }
 
     if data_total > HMKPM_MAX_BATCH_TOTAL_SIZE {
-        return Err(format!(
+        return Err(KpmError::Io(format!(
             "Batch total data size {data_total} exceeds max {}",
             HMKPM_MAX_BATCH_TOTAL_SIZE
-        ));
+        )));
     }
 
     let count = requests.len();
-    let entries_bytes = count * HMKPM_BATCH_ENTRY_SIZE;
-    let total_len = HMKPM_BATCH_HDR_SIZE + entries_bytes + data_total;
+    let entries_bytes = count
+        .checked_mul(HMKPM_BATCH_ENTRY_SIZE)
+        .ok_or_else(|| KpmError::Io("Batch entries size overflow".to_string()))?;
+    let total_len = checked_buf_len(
+        HMKPM_BATCH_HDR_SIZE,
+        count,
+        HMKPM_BATCH_ENTRY_SIZE,
+        data_total,
+    )
+    .map_err(KpmError::Io)?;
 
-    let mut buf = AlignedHeapBuf::new(total_len);
+    buf.ensure_len(total_len);
 
     // Header
     let hdr_ptr = buf.as_mut_ptr() as *mut HmkpmBatchHdr;
-    // SAFETY: buf is allocated with total_len >= HMKPM_BATCH_HDR_SIZE and is 8-byte aligned.
+    // SAFETY: buf is ensured to have total_len >= HMKPM_BATCH_HDR_SIZE and is 8-byte aligned.
     unsafe {
         std::ptr::write(
             hdr_ptr,
             HmkpmBatchHdr {
-                pid: pid as i32,
+                pid: pid_i32,
                 _pad: 0,
                 count: count as u64,
                 data_total: data_total as u64,
@@ -1221,7 +1313,7 @@ pub fn read_batch(pid: u32, requests: &[(u64, usize)]) -> Result<Vec<Vec<u8>>, S
     // SAFETY: `HMKPM_BATCH_HDR_SIZE` (24) is 8-byte aligned and within `buf` (length `total_len`).
     let entries_ptr = unsafe { buf.as_mut_ptr().add(HMKPM_BATCH_HDR_SIZE) as *mut HmkpmBatchEntry };
     for (i, &(addr, sz)) in requests.iter().enumerate() {
-        // SAFETY: i < count, entries_ptr is 8-byte aligned, and the memory buffer was allocated with sufficient capacity.
+        // SAFETY: i < count, entries_ptr is 8-byte aligned, and the buffer holds `count` entries.
         unsafe {
             std::ptr::write(
                 entries_ptr.add(i),
@@ -1237,48 +1329,64 @@ pub fn read_batch(pid: u32, requests: &[(u64, usize)]) -> Result<Vec<Vec<u8>>, S
     let ret = unsafe { kpm_syscall(HMKPM_MAGIC_READ_BATCH, buf.as_mut_ptr(), total_len as u64) };
 
     if ret != 0 {
-        return Err(format!(
-            "HMKPM batch read failed: pid={pid} count={count} ret={ret} errno={}",
-            std::io::Error::last_os_error()
+        let err = std::io::Error::last_os_error();
+        let raw_errno = err.raw_os_error().unwrap_or(0);
+        return Err(classify_read_errno(
+            pid,
+            raw_errno,
+            format!("HMKPM batch read failed: pid={pid} count={count} ret={ret} errno={err}"),
         ));
     }
 
-    // Extract results
+    // Extract byte spans using actual sizes written back by the kernel without allocating per-entry Vecs
     let data_start = HMKPM_BATCH_HDR_SIZE + entries_bytes;
-    let mut results = Vec::with_capacity(count);
-    let mut current_data_off = data_start;
+    let mut actual_sizes = Vec::with_capacity(count);
     // SAFETY: `HMKPM_BATCH_HDR_SIZE` (24) is 8-byte aligned and within `buf`.
     let entries_read_ptr =
         unsafe { buf.as_ptr().add(HMKPM_BATCH_HDR_SIZE) as *const HmkpmBatchEntry };
-
-    for (i, req) in requests.iter().enumerate().take(count) {
+    for i in 0..count {
         // SAFETY: `i < count` and every entry slot in `buf` was initialized and populated by the kernel.
-        let actual_size = unsafe { (*entries_read_ptr.add(i)).size as usize };
-        let req_size = req.1;
-
-        let entry_data = if actual_size > 0 && actual_size <= req_size {
-            buf[current_data_off..current_data_off + req_size].to_vec()
-        } else {
-            vec![0u8; req_size]
-        };
-
-        results.push(entry_data);
-        current_data_off += req_size;
+        actual_sizes.push(unsafe { (*entries_read_ptr.add(i)).size });
     }
+    collect_batch_read_spans(requests, &actual_sizes, data_start, out_spans);
 
+    Ok(())
+}
+
+/// Executes batch reads across multiple addresses in a single kernel syscall.
+/// Returns a vector with the read buffers.
+#[allow(dead_code)]
+pub fn read_batch(pid: u32, requests: &[(u64, usize)]) -> Result<Vec<Vec<u8>>, String> {
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut buf = AlignedHeapBuf::new(0);
+    let mut spans = Vec::with_capacity(requests.len());
+    read_batch_into(pid, requests, &mut buf, &mut spans).map_err(String::from)?;
+
+    let mut results = Vec::with_capacity(requests.len());
+    for (req, span) in requests.iter().zip(spans) {
+        let entry_data = if let Some((off, len)) = span {
+            buf[off..off + len].to_vec()
+        } else {
+            vec![0u8; req.1]
+        };
+        results.push(entry_data);
+    }
     Ok(results)
 }
 
-/// Executes batch writes across multiple addresses in a single kernel syscall,
-/// returning a structured `KpmError` on Lockless Mode, dead PID, or kernel I/O error.
-pub fn write_batch_checked(pid: u32, writes: &[(u64, &[u8])]) -> Result<usize, KpmError> {
+/// Executes batch writes using a caller-owned reusable aligned buffer.
+pub(crate) fn write_batch_checked_with_buf<T: AsRef<[u8]>>(
+    pid: u32,
+    writes: &[(u64, T)],
+    buf: &mut AlignedHeapBuf,
+) -> Result<usize, KpmError> {
     if writes.is_empty() {
         return Ok(0);
     }
 
-    if pid == 0 {
-        return Err(KpmError::Io("PID cannot be 0".to_string()));
-    }
+    let pid_i32 = pid_to_i32(pid).map_err(KpmError::Io)?;
 
     if writes.len() > HMKPM_MAX_BATCH_ENTRIES {
         return Err(KpmError::Io(format!(
@@ -1289,8 +1397,8 @@ pub fn write_batch_checked(pid: u32, writes: &[(u64, &[u8])]) -> Result<usize, K
     }
 
     let mut data_total = 0usize;
-    for &(_, data) in writes {
-        let sz = data.len();
+    for (_, data) in writes {
+        let sz = data.as_ref().len();
         if sz > HMKPM_MAX_ENTRY_SIZE {
             return Err(KpmError::Io(format!(
                 "Batch entry size {sz} exceeds max entry size {HMKPM_MAX_ENTRY_SIZE}"
@@ -1309,19 +1417,27 @@ pub fn write_batch_checked(pid: u32, writes: &[(u64, &[u8])]) -> Result<usize, K
     }
 
     let count = writes.len();
-    let entries_bytes = count * HMKPM_BATCH_ENTRY_SIZE;
-    let total_len = HMKPM_BATCH_HDR_SIZE + entries_bytes + data_total;
+    let entries_bytes = count
+        .checked_mul(HMKPM_BATCH_ENTRY_SIZE)
+        .ok_or_else(|| KpmError::Io("Batch entries size overflow".to_string()))?;
+    let total_len = checked_buf_len(
+        HMKPM_BATCH_HDR_SIZE,
+        count,
+        HMKPM_BATCH_ENTRY_SIZE,
+        data_total,
+    )
+    .map_err(KpmError::Io)?;
 
-    let mut buf = AlignedHeapBuf::new(total_len);
+    buf.ensure_len(total_len);
 
     // Header
     let hdr_ptr = buf.as_mut_ptr() as *mut HmkpmBatchHdr;
-    // SAFETY: buf is allocated with total_len >= HMKPM_BATCH_HDR_SIZE and is 8-byte aligned.
+    // SAFETY: buf is ensured to have total_len >= HMKPM_BATCH_HDR_SIZE and is 8-byte aligned.
     unsafe {
         std::ptr::write(
             hdr_ptr,
             HmkpmBatchHdr {
-                pid: pid as i32,
+                pid: pid_i32,
                 _pad: 0,
                 count: count as u64,
                 data_total: data_total as u64,
@@ -1335,16 +1451,23 @@ pub fn write_batch_checked(pid: u32, writes: &[(u64, &[u8])]) -> Result<usize, K
     let data_start = HMKPM_BATCH_HDR_SIZE + entries_bytes;
     let mut data_curr = data_start;
 
-    for (i, &(addr, data)) in writes.iter().enumerate() {
-        let sz = data.len() as u64;
+    for (i, (addr, data)) in writes.iter().enumerate() {
+        let data_bytes = data.as_ref();
+        let sz = data_bytes.len() as u64;
         // SAFETY: i < count, corresponding memory was allocated inside buf.
         unsafe {
-            std::ptr::write(entries_ptr.add(i), HmkpmBatchEntry { addr, size: sz });
+            std::ptr::write(
+                entries_ptr.add(i),
+                HmkpmBatchEntry {
+                    addr: *addr,
+                    size: sz,
+                },
+            );
         }
 
-        if !data.is_empty() {
-            buf[data_curr..data_curr + data.len()].copy_from_slice(data);
-            data_curr += data.len();
+        if !data_bytes.is_empty() {
+            buf[data_curr..data_curr + data_bytes.len()].copy_from_slice(data_bytes);
+            data_curr += data_bytes.len();
         }
     }
 
@@ -1369,12 +1492,22 @@ pub fn write_batch_checked(pid: u32, writes: &[(u64, &[u8])]) -> Result<usize, K
     for (i, write_item) in writes.iter().enumerate().take(count) {
         // SAFETY: `i < count` and `entries_read_ptr` points to kernel-updated `HmkpmBatchEntry` array.
         let actual_size = unsafe { (*entries_read_ptr.add(i)).size as usize };
-        if actual_size == write_item.1.len() {
+        if actual_size == write_item.1.as_ref().len() {
             success_count += 1;
         }
     }
 
     Ok(success_count)
+}
+
+/// Executes batch writes across multiple addresses in a single kernel syscall,
+/// returning a structured `KpmError` on Lockless Mode, dead PID, or kernel I/O error.
+pub fn write_batch_checked(pid: u32, writes: &[(u64, &[u8])]) -> Result<usize, KpmError> {
+    if writes.is_empty() {
+        return Ok(0);
+    }
+    let mut buf = AlignedHeapBuf::new(0);
+    write_batch_checked_with_buf(pid, writes, &mut buf)
 }
 
 /// Executes batch writes across multiple addresses in a single kernel syscall.
@@ -1383,15 +1516,17 @@ pub fn write_batch(pid: u32, writes: &[(u64, &[u8])]) -> Result<usize, String> {
     write_batch_checked(pid, writes).map_err(String::from)
 }
 
-/// Translates a batch of virtual addresses to physical addresses and inspects page table flags.
-pub fn v2p_batch(pid: u32, entries: &mut [HmkpmV2pEntry]) -> Result<(), String> {
+/// Translates a batch of virtual addresses using a caller-owned reusable aligned buffer.
+pub(crate) fn v2p_batch_with_buf(
+    pid: u32,
+    entries: &mut [HmkpmV2pEntry],
+    buf: &mut AlignedHeapBuf,
+) -> Result<(), String> {
     if entries.is_empty() {
         return Ok(());
     }
 
-    if pid == 0 {
-        return Err("PID cannot be 0".to_string());
-    }
+    let pid_i32 = pid_to_i32(pid)?;
 
     let count = entries.len();
     if count > HMKPM_MAX_V2P_ENTRIES {
@@ -1400,19 +1535,18 @@ pub fn v2p_batch(pid: u32, entries: &mut [HmkpmV2pEntry]) -> Result<(), String> 
         ));
     }
 
-    let entries_bytes = count * HMKPM_V2P_ENTRY_SIZE;
-    let total_len = HMKPM_V2P_HDR_SIZE + entries_bytes;
+    let total_len = checked_buf_len(HMKPM_V2P_HDR_SIZE, count, HMKPM_V2P_ENTRY_SIZE, 0)?;
 
-    let mut buf = AlignedHeapBuf::new(total_len);
+    buf.ensure_len(total_len);
 
     // Header
     let hdr_ptr = buf.as_mut_ptr() as *mut HmkpmV2pHdr;
-    // SAFETY: buf is allocated with total_len >= HMKPM_V2P_HDR_SIZE and is 8-byte aligned.
+    // SAFETY: buf is ensured to have total_len >= HMKPM_V2P_HDR_SIZE and is 8-byte aligned.
     unsafe {
         std::ptr::write(
             hdr_ptr,
             HmkpmV2pHdr {
-                pid: pid as i32,
+                pid: pid_i32,
                 _pad: 0,
                 count: count as u64,
             },
@@ -1446,6 +1580,15 @@ pub fn v2p_batch(pid: u32, entries: &mut [HmkpmV2pEntry]) -> Result<(), String> 
     }
 
     Ok(())
+}
+
+/// Translates a batch of virtual addresses to physical addresses and inspects page table flags.
+pub fn v2p_batch(pid: u32, entries: &mut [HmkpmV2pEntry]) -> Result<(), String> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let mut buf = AlignedHeapBuf::new(0);
+    v2p_batch_with_buf(pid, entries, &mut buf)
 }
 
 /// Cursor position for resuming truncated in-kernel scans (`HMKPM_SCAN_FLAG_RESUME`).
@@ -1551,9 +1694,24 @@ pub fn scan_kernel_addrs(
         None => (flags & !HMKPM_SCAN_FLAG_RESUME, 0, 0),
     };
 
-    let ranges_bytes = ranges.len() * HMKPM_SCAN_RANGE_SIZE;
-    let matches_bytes = max_matches_clamped * std::mem::size_of::<u64>();
-    let total_len = HMKPM_SCAN_HDR_SIZE + ranges_bytes + pattern_bytes + mask_bytes + matches_bytes;
+    let pid_i32 = pid_to_i32(pid)?;
+    let ranges_bytes = ranges
+        .len()
+        .checked_mul(HMKPM_SCAN_RANGE_SIZE)
+        .ok_or_else(|| "Scan ranges size overflow".to_string())?;
+    let matches_bytes = max_matches_clamped
+        .checked_mul(std::mem::size_of::<u64>())
+        .ok_or_else(|| "Scan matches size overflow".to_string())?;
+    let extra_bytes = pattern_bytes
+        .checked_add(mask_bytes)
+        .and_then(|v| v.checked_add(matches_bytes))
+        .ok_or_else(|| "Scan buffer size overflow".to_string())?;
+    let total_len = checked_buf_len(
+        HMKPM_SCAN_HDR_SIZE,
+        ranges.len(),
+        HMKPM_SCAN_RANGE_SIZE,
+        extra_bytes,
+    )?;
 
     let mut buf = AlignedHeapBuf::new(total_len);
 
@@ -1563,7 +1721,7 @@ pub fn scan_kernel_addrs(
         std::ptr::write(
             hdr_ptr,
             HmkpmScanHdr {
-                pid: pid as i32,
+                pid: pid_i32,
                 scan_type,
                 op,
                 align,
@@ -1708,11 +1866,24 @@ pub fn scan_kernel_with_values(
         ),
     };
 
+    let pid_i32 = pid_to_i32(pid)?;
     let max_matches_clamped = max_matches.min(HMKPM_MAX_SCAN_MATCHES);
-    let ranges_bytes = ranges.len() * HMKPM_SCAN_RANGE_SIZE;
-    let matches_start = HMKPM_SCAN_HDR_SIZE + ranges_bytes;
-    let matches_bytes = max_matches_clamped * HMKPM_SCAN_VAL_MATCH_SIZE;
-    let total_len = matches_start + matches_bytes;
+    let ranges_bytes = ranges
+        .len()
+        .checked_mul(HMKPM_SCAN_RANGE_SIZE)
+        .ok_or_else(|| "Scan ranges size overflow".to_string())?;
+    let matches_start = HMKPM_SCAN_HDR_SIZE
+        .checked_add(ranges_bytes)
+        .ok_or_else(|| "Scan header+ranges overflow".to_string())?;
+    let matches_bytes = max_matches_clamped
+        .checked_mul(HMKPM_SCAN_VAL_MATCH_SIZE)
+        .ok_or_else(|| "Scan matches size overflow".to_string())?;
+    let total_len = checked_buf_len(
+        HMKPM_SCAN_HDR_SIZE,
+        ranges.len(),
+        HMKPM_SCAN_RANGE_SIZE,
+        matches_bytes,
+    )?;
 
     let mut buf = AlignedHeapBuf::new(total_len);
 
@@ -1722,7 +1893,7 @@ pub fn scan_kernel_with_values(
         std::ptr::write(
             hdr_ptr,
             HmkpmScanHdr {
-                pid: pid as i32,
+                pid: pid_i32,
                 scan_type,
                 op,
                 align,
@@ -1888,12 +2059,23 @@ pub fn read_chain(pid: u32, chains: &[ChainRequest<'_>]) -> Result<Vec<ChainResu
         ));
     }
 
+    let pid_i32 = pid_to_i32(pid)?;
     let count = chains.len();
-    let reqs_bytes = count * HMKPM_CHAIN_REQ_SIZE;
-    let offsets_start = HMKPM_CHAIN_HDR_SIZE + reqs_bytes;
-    let offsets_bytes = total_offsets * std::mem::size_of::<i64>();
-    let data_start = offsets_start + offsets_bytes;
-    let total_len = data_start + data_total;
+    let reqs_bytes = count
+        .checked_mul(HMKPM_CHAIN_REQ_SIZE)
+        .ok_or_else(|| "Chain requests size overflow".to_string())?;
+    let offsets_start = HMKPM_CHAIN_HDR_SIZE
+        .checked_add(reqs_bytes)
+        .ok_or_else(|| "Chain header+reqs overflow".to_string())?;
+    let offsets_bytes = total_offsets
+        .checked_mul(std::mem::size_of::<i64>())
+        .ok_or_else(|| "Chain offsets size overflow".to_string())?;
+    let data_start = offsets_start
+        .checked_add(offsets_bytes)
+        .ok_or_else(|| "Chain data offset overflow".to_string())?;
+    let total_len = data_start
+        .checked_add(data_total)
+        .ok_or_else(|| "Chain total size overflow".to_string())?;
 
     let mut buf = AlignedHeapBuf::new(total_len);
 
@@ -1903,7 +2085,7 @@ pub fn read_chain(pid: u32, chains: &[ChainRequest<'_>]) -> Result<Vec<ChainResu
         std::ptr::write(
             hdr_ptr,
             HmkpmChainHdr {
-                pid: pid as i32,
+                pid: pid_i32,
                 count: count as u32,
                 total_offsets: total_offsets as u64,
                 data_total: data_total as u64,
@@ -2011,14 +2193,14 @@ pub fn scan_refine_values(
         ));
     }
 
+    let pid_i32 = pid_to_i32(pid)?;
     let count = items.len();
     let cap_u32 = if max_matches == 0 || max_matches >= count {
         0u32
     } else {
         max_matches as u32
     };
-    let items_bytes = count * HMKPM_SCAN_VAL_MATCH_SIZE;
-    let total_len = HMKPM_REFINE_HDR_SIZE + items_bytes;
+    let total_len = checked_buf_len(HMKPM_REFINE_HDR_SIZE, count, HMKPM_SCAN_VAL_MATCH_SIZE, 0)?;
 
     let mut buf = AlignedHeapBuf::new(total_len);
 
@@ -2028,7 +2210,7 @@ pub fn scan_refine_values(
         std::ptr::write(
             hdr_ptr,
             HmkpmRefineHdr {
-                pid: pid as i32,
+                pid: pid_i32,
                 scan_type,
                 op,
                 flags: HMKPM_REFINE_FLAG_WITH_VALUES,
@@ -2099,8 +2281,8 @@ pub fn enum_regions_page(
         ));
     }
 
-    let entries_bytes = max_regions * HMKPM_REGION_ENTRY_SIZE;
-    let total_len = HMKPM_ENUM_HDR_SIZE + entries_bytes;
+    let pid_i32 = pid_to_i32(pid)?;
+    let total_len = checked_buf_len(HMKPM_ENUM_HDR_SIZE, max_regions, HMKPM_REGION_ENTRY_SIZE, 0)?;
     let mut buf = AlignedHeapBuf::new(total_len);
 
     let hdr_ptr = buf.as_mut_ptr() as *mut HmkpmEnumHdr;
@@ -2109,7 +2291,7 @@ pub fn enum_regions_page(
         std::ptr::write(
             hdr_ptr,
             HmkpmEnumHdr {
-                pid: pid as i32,
+                pid: pid_i32,
                 flags,
                 start_va,
                 end_va,
@@ -2200,8 +2382,8 @@ pub fn enum_vmas_page(
         ));
     }
 
-    let entries_bytes = max_entries * HMKPM_VMA_ENTRY_SIZE;
-    let total_len = HMKPM_VMA_HDR_SIZE + entries_bytes;
+    let pid_i32 = pid_to_i32(pid)?;
+    let total_len = checked_buf_len(HMKPM_VMA_HDR_SIZE, max_entries, HMKPM_VMA_ENTRY_SIZE, 0)?;
     let mut buf = AlignedHeapBuf::new(total_len);
 
     let hdr_ptr = buf.as_mut_ptr() as *mut HmkpmVmaHdr;
@@ -2210,7 +2392,7 @@ pub fn enum_vmas_page(
         std::ptr::write(
             hdr_ptr,
             HmkpmVmaHdr {
-                pid: pid as i32,
+                pid: pid_i32,
                 flags,
                 start_va,
                 end_va,
@@ -2428,8 +2610,22 @@ pub fn fsnotify_set_uids(uids: &[u32]) -> Result<HmkpmFsnotifyStatus, String> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_pid_to_i32_and_partial_batch_read_spans() {
+        assert!(pid_to_i32(0).is_err());
+        assert_eq!(pid_to_i32(1234).unwrap(), 1234);
+        assert!(pid_to_i32(u32::MAX).is_err());
+
+        let reqs = [(0x1000, 4), (0x2000, 8), (0x3000, 4)];
+        let actual = [4u64, 5u64, 0u64]; // full, partial, failed
+        let mut spans = Vec::new();
+        collect_batch_read_spans(&reqs, &actual, 72, &mut spans);
+        assert_eq!(spans, vec![Some((72, 4)), Some((76, 5)), None]);
+    }
 
     #[test]
     fn test_classify_write_errno_lockless() {
@@ -2449,6 +2645,35 @@ mod tests {
     fn test_classify_write_errno_generic_io() {
         let err = classify_write_errno(100, libc::EFAULT, "bad address".to_string());
         assert!(matches!(err, KpmError::Io(ref msg) if msg == "bad address"));
+    }
+
+    #[test]
+    fn test_classify_read_errno_process_dead_and_io() {
+        let dead = classify_read_errno(4321, 3, "ESRCH".to_string());
+        assert!(matches!(dead, KpmError::ProcessDead { pid: 4321, .. }));
+        let io = classify_read_errno(100, libc::EFAULT, "fault".to_string());
+        assert!(matches!(io, KpmError::Io(ref msg) if msg == "fault"));
+    }
+
+    #[test]
+    fn test_aligned_heap_buf_ensure_len_reuses_capacity() {
+        let mut buf = AlignedHeapBuf::new(0);
+        assert_eq!(buf.len(), 0);
+        buf.ensure_len(64);
+        let ptr_initial = buf.as_ptr();
+        let cap_initial = buf.data.capacity();
+        assert_eq!(buf.len(), 64);
+
+        // Shrinking logical length must reuse existing allocation without reallocating.
+        buf.ensure_len(16);
+        assert_eq!(buf.len(), 16);
+        assert_eq!(buf.as_ptr(), ptr_initial);
+        assert_eq!(buf.data.capacity(), cap_initial);
+
+        // Growing past capacity expands cleanly and stays 8-byte aligned.
+        buf.ensure_len(4096);
+        assert_eq!(buf.len(), 4096);
+        assert_eq!((buf.as_ptr() as usize) % 8, 0);
     }
 
     #[test]
@@ -2541,7 +2766,7 @@ mod tests {
             version_patch: HMKPM_VERSION_PATCH,
             ..Default::default()
         };
-        assert!(validate_version_info(valid_ret, &valid_info).is_ok());
+        assert!(validate_version_info(valid_ret, &valid_info, None).is_ok());
 
         // Reject older or newer version_code even when struct_size matches
         let older_info = HmkpmVersionInfo {
@@ -2551,7 +2776,7 @@ mod tests {
             version_patch: 0,
             ..valid_info
         };
-        let err_old = validate_version_info(valid_ret, &older_info).unwrap_err();
+        let err_old = validate_version_info(valid_ret, &older_info, None).unwrap_err();
         assert!(err_old.contains("pinned to v3.1.0"));
         assert!(err_old.contains("v3.0.0"));
 
@@ -2560,22 +2785,22 @@ mod tests {
             version_patch: 1,
             ..valid_info
         };
-        assert!(validate_version_info(valid_ret, &patch_mismatch_info).is_err());
+        assert!(validate_version_info(valid_ret, &patch_mismatch_info, None).is_err());
 
         let minor_mismatch_info = HmkpmVersionInfo {
             version_code: (3 << 16) | (2 << 8),
             version_minor: 2,
             ..valid_info
         };
-        assert!(validate_version_info(valid_ret, &minor_mismatch_info).is_err());
+        assert!(validate_version_info(valid_ret, &minor_mismatch_info, None).is_err());
 
         // Reject invalid struct_size or magic
         let bad_size = HmkpmVersionInfo {
             struct_size: 40,
             ..valid_info
         };
-        assert!(validate_version_info(valid_ret, &bad_size).is_err());
-        assert!(validate_version_info(-1, &valid_info).is_err());
+        assert!(validate_version_info(valid_ret, &bad_size, None).is_err());
+        assert!(validate_version_info(-1, &valid_info, Some(libc::EPERM)).is_err());
     }
 
     #[test]

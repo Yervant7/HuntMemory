@@ -80,7 +80,7 @@ import com.yervant.huntmem.HuntMemApplication
 import com.yervant.huntmem.R
 import com.yervant.huntmem.backend.AttachedProcessRepository
 import com.yervant.huntmem.backend.MemoryEngine
-import com.yervant.huntmem.backend.ShellProcessProvider
+import com.yervant.huntmem.backend.NativeBridge
 import com.yervant.huntmem.ui.keyboard.KeyboardType
 import com.yervant.huntmem.ui.keyboard.VirtualTextField
 import com.yervant.huntmem.ui.theme.MonospaceAddressStyle
@@ -91,6 +91,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Duration.Companion.milliseconds
 
 private val defaultRegions = listOf(
@@ -111,9 +112,10 @@ object HuntSettingsRepository {
     private val _customRegionFilter = MutableStateFlow<String?>(null)
     val customRegionFilter: StateFlow<String?> = _customRegionFilter.asStateFlow()
 
-    @Volatile
-    var isLoadedFromPrefs: Boolean = false
-        private set
+    private val loadedFromPrefs = AtomicBoolean(false)
+
+    val isLoadedFromPrefs: Boolean
+        get() = loadedFromPrefs.get()
 
     fun updateRegions(
         regions: List<MemoryEngine.MemoryRegionType>,
@@ -126,9 +128,7 @@ object HuntSettingsRepository {
         _customRegionFilter.value = customFilter?.trim()?.takeIf { it.isNotEmpty() }
     }
 
-    fun markLoaded() {
-        isLoadedFromPrefs = true
-    }
+    fun tryMarkLoaded(): Boolean = loadedFromPrefs.compareAndSet(false, true)
 }
 
 private const val PREF_SELECTED_REGIONS = "hunt_settings_regions"
@@ -140,8 +140,7 @@ private const val PREF_MIN_SIZE = "hunt_settings_min_size"
 private const val PREF_SCAN_ENGINE = "hunt_settings_scan_engine"
 
 internal fun ensureSettingsLoaded(context: Context) {
-    if (HuntSettingsRepository.isLoadedFromPrefs) return
-    HuntSettingsRepository.markLoaded()
+    if (!HuntSettingsRepository.tryMarkLoaded()) return
     val prefs = context.getSharedPreferences(HuntMemApplication.SP_NAME, Context.MODE_PRIVATE)
     val savedRegionsStr = prefs.getString(PREF_SELECTED_REGIONS, null)
     val parsedRegions = if (!savedRegionsStr.isNullOrBlank()) {
@@ -230,11 +229,6 @@ fun HuntSettings(
     context: Context,
     onNavigateToProcesses: () -> Unit = {}
 ) {
-    remember(context) {
-        ensureSettingsLoaded(context)
-        true
-    }
-
     val allRegions = remember {
         MemoryEngine.MemoryRegionType.entries.filter { it != MemoryEngine.MemoryRegionType.CUSTOM }
     }
@@ -281,7 +275,7 @@ fun HuntSettings(
         if (currentPid != null) {
             delay(150L.milliseconds)
             val details = withContext(Dispatchers.IO) {
-                if (!ShellProcessProvider().isProcessRunning(currentPid.toString())) {
+                if (!NativeBridge.isProcessAlive(currentPid)) {
                     return@withContext null
                 }
                 val allMemoryMaps = MemoryEngine.getMemoryMaps(
@@ -575,7 +569,7 @@ fun HuntSettings(
             modifier = Modifier.weight(1f),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            items(visibleRegions.value) { region ->
+            items(items = visibleRegions.value, key = { it.code }) { region ->
                 RegionItem(
                     context = context,
                     region = region,

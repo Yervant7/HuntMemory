@@ -25,10 +25,11 @@
 //! dynamic Compose overlay menus, interactive dialogs, and 2D Canvas rendering.
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -41,6 +42,7 @@ use crate::logger;
 use crate::maps;
 use crate::scanner;
 use crate::types::*;
+use crate::v2p;
 use crate::{get_session, insert_session, remove_session};
 
 /// Maximum heap memory a single Lua 5.4 VM instance may allocate (64 MiB).
@@ -49,6 +51,10 @@ const LUA_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_LOG_BUFFER_LINES: usize = 500;
 /// Maximum retained UTF-8 bytes in the script execution result buffer returned over Binder.
 const MAX_LOG_BUFFER_BYTES: usize = 64 * 1024;
+/// Maximum bytes a single `hmem.read_bytes` call may allocate and read (10 MiB).
+const MAX_LUA_READ_BYTES: usize = 10 * 1024 * 1024;
+/// Maximum bytes a single `hmem.copy_memory` call may allocate and copy (10 MiB).
+const MAX_LUA_COPY_BYTES: usize = 10 * 1024 * 1024;
 /// Maximum bytes a single `hmem.dump_memory` invocation may dump (50 MiB).
 const DUMP_MEMORY_MAX_BYTES: usize = 50 * 1024 * 1024;
 /// Chunk size for `hmem.dump_memory` reads (4 MiB).
@@ -226,17 +232,36 @@ fn format_utc_date(fmt: &str, secs: i64) -> String {
     while let Some(c) = chars.next() {
         if c == '%' {
             match chars.next() {
-                Some('Y') => out.push_str(&format!("{year:04}")),
-                Some('m') => out.push_str(&format!("{month:02}")),
-                Some('d') => out.push_str(&format!("{day:02}")),
-                Some('H') => out.push_str(&format!("{hour:02}")),
-                Some('M') => out.push_str(&format!("{min:02}")),
-                Some('S') => out.push_str(&format!("{sec:02}")),
-                Some('F') => out.push_str(&format!("{year:04}-{month:02}-{day:02}")),
-                Some('T') => out.push_str(&format!("{hour:02}:{min:02}:{sec:02}")),
-                Some('c') => out.push_str(&format!(
-                    "{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}"
-                )),
+                Some('Y') => {
+                    let _ = write!(out, "{year:04}");
+                }
+                Some('m') => {
+                    let _ = write!(out, "{month:02}");
+                }
+                Some('d') => {
+                    let _ = write!(out, "{day:02}");
+                }
+                Some('H') => {
+                    let _ = write!(out, "{hour:02}");
+                }
+                Some('M') => {
+                    let _ = write!(out, "{min:02}");
+                }
+                Some('S') => {
+                    let _ = write!(out, "{sec:02}");
+                }
+                Some('F') => {
+                    let _ = write!(out, "{year:04}-{month:02}-{day:02}");
+                }
+                Some('T') => {
+                    let _ = write!(out, "{hour:02}:{min:02}:{sec:02}");
+                }
+                Some('c') => {
+                    let _ = write!(
+                        out,
+                        "{year:04}-{month:02}-{day:02} {hour:02}:{min:02}:{sec:02}"
+                    );
+                }
                 Some('%') => out.push('%'),
                 Some(other) => {
                     out.push('%');
@@ -259,7 +284,12 @@ fn create_sandboxed_lua() -> mlua::Result<Lua> {
         | mlua::StdLib::UTF8
         | mlua::StdLib::MATH;
     let lua = Lua::new_with(allowed_libs, mlua::LuaOptions::default())?;
-    let _ = lua.set_memory_limit(LUA_MEMORY_LIMIT_BYTES);
+    if let Err(e) = lua.set_memory_limit(LUA_MEMORY_LIMIT_BYTES) {
+        logger::warn(
+            "LuaScript",
+            &format!("Failed to set Lua memory limit ({LUA_MEMORY_LIMIT_BYTES} bytes): {e}"),
+        );
+    }
 
     let globals = lua.globals();
     // Strip filesystem chunk loaders from base library.
@@ -346,12 +376,12 @@ fn create_sandboxed_lua() -> mlua::Result<Lua> {
 
 /// Signals the active Lua script execution to interrupt and terminate immediately.
 pub fn cancel_script() {
-    SCRIPT_CANCELLED.store(true, Ordering::SeqCst);
+    SCRIPT_CANCELLED.store(true, Ordering::Release);
 }
 
 /// Returns whether script cancellation has been requested.
 pub fn is_script_cancelled() -> bool {
-    SCRIPT_CANCELLED.load(Ordering::Relaxed)
+    SCRIPT_CANCELLED.load(Ordering::Acquire)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -433,6 +463,7 @@ struct CanvasFrameBuffer {
     in_frame: bool,
     packet: Vec<u8>,
     count: u16,
+    truncated_logged: bool,
 }
 
 impl CanvasFrameBuffer {
@@ -441,6 +472,7 @@ impl CanvasFrameBuffer {
             in_frame: false,
             packet: Vec::new(),
             count: 0,
+            truncated_logged: false,
         }
     }
 
@@ -454,6 +486,23 @@ impl CanvasFrameBuffer {
         self.packet.push(CANVAS_MODE_REPLACE);
         self.packet.extend_from_slice(&0u16.to_le_bytes());
         self.count = 0;
+        self.truncated_logged = false;
+    }
+
+    fn push_command<F: FnOnce(&mut Vec<u8>)>(&mut self, encode: F) -> bool {
+        if self.count == u16::MAX {
+            if !self.truncated_logged {
+                self.truncated_logged = true;
+                logger::warn(
+                    "LuaScript",
+                    "Canvas frame buffer reached u16::MAX commands; ignoring extra commands",
+                );
+            }
+            return false;
+        }
+        encode(&mut self.packet);
+        self.count += 1;
+        true
     }
 
     fn take_flush_packet(&mut self) -> Option<Vec<u8>> {
@@ -467,6 +516,7 @@ impl CanvasFrameBuffer {
             self.packet[2] = count_bytes[1];
         }
         self.count = 0;
+        self.truncated_logged = false;
         Some(std::mem::take(&mut self.packet))
     }
 }
@@ -827,40 +877,78 @@ pub fn scan_aob_in_regions(
 
     let first_byte = pattern[0].0;
     let first_mask = pattern[0].1;
+    let first_masked = first_byte & first_mask;
+
+    let mut v2p_reader = match v2p::V2pReader::new(pid) {
+        Ok(reader) => Some(reader),
+        Err(e) => {
+            logger::debug(
+                "LuaScript",
+                &format!("AoB fallback V2pReader unavailable for pid={pid}: {e}"),
+            );
+            None
+        }
+    };
 
     let mut chunk_buf = vec![0u8; 1024 * 1024]; // 1MB chunk
     for r in regions {
-        let mut cur_addr = r.start;
-        while cur_addr < r.end {
-            if is_script_cancelled() {
-                return matches;
-            }
-            let read_len = ((r.end - cur_addr) as usize).min(chunk_buf.len());
-            if kpm::read_memory(pid, cur_addr, &mut chunk_buf[..read_len]).is_ok() {
-                let slice = &chunk_buf[..read_len];
-                if slice.len() >= pat_len {
-                    for i in 0..=(slice.len() - pat_len) {
-                        if (slice[i] & first_mask) == first_byte {
-                            let mut matched = true;
-                            for (j, &(expected, mask)) in pattern.iter().enumerate().skip(1) {
-                                if (slice[i + j] & mask) != expected {
-                                    matched = false;
-                                    break;
+        if is_script_cancelled() {
+            return matches;
+        }
+        let present_ranges = match v2p_reader.as_mut() {
+            Some(reader) => match reader.get_present_ranges(r.start, r.end, v2p::PAGE_FLAG_PRESENT)
+            {
+                Ok(ranges) => ranges,
+                Err(e) => {
+                    logger::debug(
+                        "LuaScript",
+                        &format!(
+                            "AoB fallback V2P query failed for {:#x}..{:#x}: {e}",
+                            r.start, r.end
+                        ),
+                    );
+                    vec![(r.start, r.end)]
+                }
+            },
+            None => vec![(r.start, r.end)],
+        };
+
+        for (range_start, range_end) in present_ranges {
+            let mut cur_addr = range_start;
+            while cur_addr < range_end {
+                if is_script_cancelled() {
+                    return matches;
+                }
+                let read_len = ((range_end - cur_addr) as usize).min(chunk_buf.len());
+                if kpm::read_memory(pid, cur_addr, &mut chunk_buf[..read_len]).is_ok() {
+                    let slice = &chunk_buf[..read_len];
+                    if slice.len() >= pat_len {
+                        for i in 0..=(slice.len() - pat_len) {
+                            if (slice[i] & first_mask) == first_masked {
+                                let mut matched = true;
+                                for (j, &(expected, mask)) in pattern.iter().enumerate().skip(1) {
+                                    if (slice[i + j] & mask) != (expected & mask) {
+                                        matched = false;
+                                        break;
+                                    }
                                 }
-                            }
-                            if matched {
-                                matches.push(cur_addr + i as u64);
-                                if matches.len() >= max_results {
-                                    return matches;
+                                if matched {
+                                    matches.push(cur_addr + i as u64);
+                                    if matches.len() >= max_results {
+                                        return matches;
+                                    }
                                 }
                             }
                         }
                     }
                 }
+                if cur_addr.saturating_add(read_len as u64) >= range_end {
+                    break;
+                }
+                // Overlap by pat_len - 1 so matches spanning chunk boundaries are not missed
+                let advance = read_len.saturating_sub(pat_len.saturating_sub(1)).max(1);
+                cur_addr = cur_addr.saturating_add(advance as u64);
             }
-            // Overlap by pat_len - 1 so matches spanning chunk boundaries are not missed
-            let advance = read_len.saturating_sub(pat_len.saturating_sub(1)).max(1);
-            cur_addr += advance as u64;
         }
     }
     matches
@@ -924,13 +1012,150 @@ fn b64_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn decode_obscured_bytes(buf: &[u8], otype: ObscuredType) -> Result<String, String> {
+    match otype {
+        ObscuredType::ObscuredInt => {
+            let k = buf
+                .get(..4)
+                .and_then(read_le_u32)
+                .ok_or_else(|| "Buffer too short for ObscuredInt key".to_string())?;
+            let v = buf
+                .get(4..8)
+                .and_then(read_le_u32)
+                .ok_or_else(|| "Buffer too short for ObscuredInt value".to_string())?;
+            Ok(((k ^ v) as i32).to_string())
+        }
+        ObscuredType::ObscuredFloat => {
+            let k = buf
+                .get(..4)
+                .and_then(read_le_u32)
+                .ok_or_else(|| "Buffer too short for ObscuredFloat key".to_string())?;
+            let v = buf
+                .get(4..8)
+                .and_then(read_le_u32)
+                .ok_or_else(|| "Buffer too short for ObscuredFloat value".to_string())?;
+            Ok(f32::from_bits(k ^ v).to_string())
+        }
+        ObscuredType::ObscuredDouble => {
+            let k = buf
+                .get(..8)
+                .and_then(read_le_u64)
+                .ok_or_else(|| "Buffer too short for ObscuredDouble key".to_string())?;
+            let v = buf
+                .get(8..16)
+                .and_then(read_le_u64)
+                .ok_or_else(|| "Buffer too short for ObscuredDouble value".to_string())?;
+            Ok(f64::from_bits(k ^ v).to_string())
+        }
+        ObscuredType::ObscuredLong => {
+            let k = buf
+                .get(..8)
+                .and_then(read_le_u64)
+                .ok_or_else(|| "Buffer too short for ObscuredLong key".to_string())?;
+            let v = buf
+                .get(8..16)
+                .and_then(read_le_u64)
+                .ok_or_else(|| "Buffer too short for ObscuredLong value".to_string())?;
+            Ok(((k ^ v) as i64).to_string())
+        }
+    }
+}
+
+fn decode_big_double_bytes(buf: &[u8]) -> Result<String, String> {
+    let m = buf
+        .get(..8)
+        .and_then(read_le_f64)
+        .ok_or_else(|| "Buffer too short for BigDouble mantissa".to_string())?;
+    let exp32 = buf
+        .get(8..12)
+        .and_then(read_le_i32)
+        .ok_or_else(|| "Buffer too short for BigDouble exponent".to_string())?;
+    let upper = buf
+        .get(12..16)
+        .and_then(read_le_u32)
+        .ok_or_else(|| "Buffer too short for BigDouble upper word".to_string())?;
+    if upper == 0 && exp32 != 0 {
+        Ok(format!("{m}e{exp32}"))
+    } else {
+        let exp64 = buf
+            .get(8..16)
+            .and_then(read_le_i64)
+            .ok_or_else(|| "Buffer too short for BigDouble i64 exponent".to_string())?;
+        Ok(format!("{m}e{exp64}"))
+    }
+}
+
+fn parse_base_and_offsets(
+    pid: u32,
+    base_val: mlua::Value,
+    offsets_table: &mlua::Table,
+) -> mlua::Result<(u64, Vec<i64>)> {
+    let base_addr: u64 = match base_val {
+        mlua::Value::Integer(i) => i as u64,
+        mlua::Value::Number(n) => n as u64,
+        mlua::Value::String(s) => {
+            let raw = s.to_str()?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(mlua::Error::runtime(
+                    "Base address or module name cannot be empty",
+                ));
+            }
+            if let Some(hex) = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+            {
+                u64::from_str_radix(hex, 16).map_err(mlua::Error::runtime)?
+            } else if trimmed.chars().all(|c| c.is_ascii_digit()) {
+                trimmed.parse::<u64>().map_err(mlua::Error::runtime)?
+            } else {
+                maps::get_module_base(pid, trimmed).map_err(mlua::Error::runtime)?
+            }
+        }
+        _ => return Err(mlua::Error::runtime("Invalid base address type")),
+    };
+
+    let mut offsets = Vec::new();
+    for val in offsets_table.clone().sequence_values::<mlua::Value>() {
+        let v = val?;
+        match v {
+            mlua::Value::Integer(i) => offsets.push(i),
+            mlua::Value::Number(n) => offsets.push(n as i64),
+            mlua::Value::String(s) => {
+                let raw = s.to_str()?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(mlua::Error::runtime(
+                        "Pointer offset string cannot be empty",
+                    ));
+                }
+                let parsed: i64 = parse_int_flexible(trimmed).map_err(mlua::Error::runtime)?;
+                offsets.push(parsed);
+            }
+            _ => return Err(mlua::Error::runtime("Invalid pointer offset type")),
+        }
+    }
+
+    Ok((base_addr, offsets))
+}
+
+fn has_vpn_interface(proc_net_dev: &str) -> bool {
+    const VPN_PREFIXES: [&str; 5] = ["tun", "ppp", "tap", "wg", "ipsec"];
+    proc_net_dev.lines().skip(2).any(|line| {
+        line.split_once(':').is_some_and(|(iface, _)| {
+            let name = iface.trim();
+            VPN_PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+        })
+    })
+}
+
 /// Executes a Lua script with a dedicated sandbox containing `hmem` and `canvas` APIs.
 pub fn run_script(
     pid: u32,
     script_code: &str,
     ui_callback: Arc<dyn ScriptUiCallback>,
 ) -> ScriptExecutionResult {
-    SCRIPT_CANCELLED.store(false, Ordering::SeqCst);
+    SCRIPT_CANCELLED.store(false, Ordering::Release);
     let lua = match create_sandboxed_lua() {
         Ok(instance) => instance,
         Err(e) => {
@@ -944,7 +1169,7 @@ pub fn run_script(
     };
 
     let log_buffer = Arc::new(Mutex::new(BoundedLogBuffer::new()));
-    let target_pid = Arc::new(Mutex::new(pid));
+    let target_pid = Arc::new(AtomicU32::new(pid));
 
     if let Err(e) = setup_environment(&lua, log_buffer.clone(), target_pid, ui_callback) {
         return ScriptExecutionResult {
@@ -961,12 +1186,19 @@ pub fn run_script(
         every_nth_instruction: Some(100),
         ..Default::default()
     };
-    let _ = lua.set_hook(triggers, |_lua, _debug| {
+    if let Err(e) = lua.set_hook(triggers, |_lua, _debug| {
         if is_script_cancelled() {
             return Err(mlua::Error::runtime("Script execution stopped by user"));
         }
         Ok(mlua::VmState::Continue)
-    });
+    }) {
+        return ScriptExecutionResult {
+            success: false,
+            output: String::new(),
+            error: Some(format!("Failed to install Lua cancellation hook: {e}")),
+            result: None,
+        };
+    }
 
     let eval_res = lua
         .load(script_code)
@@ -1008,7 +1240,7 @@ pub fn run_script(
 fn setup_environment(
     lua: &Lua,
     logs: Arc<Mutex<BoundedLogBuffer>>,
-    target_pid: Arc<Mutex<u32>>,
+    target_pid: Arc<AtomicU32>,
     ui: Arc<dyn ScriptUiCallback>,
 ) -> mlua::Result<()> {
     // 1. Override standard print(...) function
@@ -1046,17 +1278,14 @@ fn setup_environment(
     let p1 = target_pid.clone();
     hmem.set(
         "get_pid",
-        lua.create_function(move |_lua, ()| {
-            let pid = *p1.lock().unwrap();
-            Ok(pid)
-        })?,
+        lua.create_function(move |_lua, ()| Ok(p1.load(Ordering::Relaxed)))?,
     )?;
 
     let p2 = target_pid.clone();
     hmem.set(
         "set_pid",
         lua.create_function(move |_lua, new_pid: u32| {
-            *p2.lock().unwrap() = new_pid;
+            p2.store(new_pid, Ordering::Relaxed);
             Ok(())
         })?,
     )?;
@@ -1197,8 +1426,8 @@ fn setup_environment(
 
                 let mut initial = Vec::new();
                 if let Some(t) = selected_opt {
-                    for val in t.sequence_values::<bool>().flatten() {
-                        initial.push(val);
+                    for val in t.sequence_values::<bool>() {
+                        initial.push(val?);
                     }
                 }
 
@@ -1452,8 +1681,7 @@ fn setup_environment(
 
             let mut fb = fb_txt.lock().unwrap_or_else(|e| e.into_inner());
             if fb.in_frame {
-                encode_canvas_text(&mut fb.packet, &text, x, y, size, color, align);
-                fb.count = fb.count.saturating_add(1);
+                fb.push_command(|buf| encode_canvas_text(buf, &text, x, y, size, color, align));
                 return Ok(());
             }
             drop(fb);
@@ -1488,8 +1716,7 @@ fn setup_environment(
 
             let mut fb = fb_line.lock().unwrap_or_else(|e| e.into_inner());
             if fb.in_frame {
-                encode_canvas_line(&mut fb.packet, x1, y1, x2, y2, stroke, color);
-                fb.count = fb.count.saturating_add(1);
+                fb.push_command(|buf| encode_canvas_line(buf, x1, y1, x2, y2, stroke, color));
                 return Ok(());
             }
             drop(fb);
@@ -1526,8 +1753,9 @@ fn setup_environment(
 
             let mut fb = fb_rect.lock().unwrap_or_else(|e| e.into_inner());
             if fb.in_frame {
-                encode_canvas_rect(&mut fb.packet, x, y, width, height, stroke, color, filled);
-                fb.count = fb.count.saturating_add(1);
+                fb.push_command(|buf| {
+                    encode_canvas_rect(buf, x, y, width, height, stroke, color, filled)
+                });
                 return Ok(());
             }
             drop(fb);
@@ -1563,8 +1791,9 @@ fn setup_environment(
 
             let mut fb = fb_circ.lock().unwrap_or_else(|e| e.into_inner());
             if fb.in_frame {
-                encode_canvas_circle(&mut fb.packet, cx, cy, radius, stroke, color, filled);
-                fb.count = fb.count.saturating_add(1);
+                fb.push_command(|buf| {
+                    encode_canvas_circle(buf, cx, cy, radius, stroke, color, filled)
+                });
                 return Ok(());
             }
             drop(fb);
@@ -1591,6 +1820,13 @@ fn setup_environment(
 
         let mut actual_count: u16 = 0;
         for item in items_table.sequence_values::<mlua::Table>() {
+            if actual_count == u16::MAX {
+                logger::warn(
+                    "LuaScript",
+                    "canvas.batch_draw reached u16::MAX commands; truncating packet",
+                );
+                break;
+            }
             let t = item?;
             let typ: String = t.get("type").unwrap_or_else(|_| "text".to_string());
 
@@ -1609,7 +1845,7 @@ fn setup_environment(
                         .map(|s| parse_align_str_to_u8(&s))
                         .unwrap_or(0);
                     encode_canvas_text(&mut packet, &text, x, y, size, color, align);
-                    actual_count = actual_count.saturating_add(1);
+                    actual_count += 1;
                 }
                 "line" => {
                     let x1: f32 = t.get("x1").unwrap_or(0.0);
@@ -1622,7 +1858,7 @@ fn setup_environment(
                         .map(parse_lua_color_to_argb)
                         .unwrap_or(0xFFFFFFFF);
                     encode_canvas_line(&mut packet, x1, y1, x2, y2, stroke, color);
-                    actual_count = actual_count.saturating_add(1);
+                    actual_count += 1;
                 }
                 "rect" | "box" => {
                     let x: f32 = t.get("x").unwrap_or(0.0);
@@ -1639,7 +1875,7 @@ fn setup_environment(
                         .unwrap_or(0xFFFFFFFF);
                     let filled: bool = t.get("filled").unwrap_or(false);
                     encode_canvas_rect(&mut packet, x, y, width, height, stroke, color, filled);
-                    actual_count = actual_count.saturating_add(1);
+                    actual_count += 1;
                 }
                 "circle" => {
                     let cx: f32 = t.get("cx").or_else(|_| t.get("x")).unwrap_or(0.0);
@@ -1655,7 +1891,7 @@ fn setup_environment(
                         .unwrap_or(0xFFFFFFFF);
                     let filled: bool = t.get("filled").unwrap_or(false);
                     encode_canvas_circle(&mut packet, cx, cy, radius, stroke, color, filled);
-                    actual_count = actual_count.saturating_add(1);
+                    actual_count += 1;
                 }
                 _ => {}
             }
@@ -1680,7 +1916,7 @@ fn setup_environment(
     hmem.set(
         "read_byte",
         lua.create_function(move |_lua, addr: u64| {
-            let pid = *p_rb.lock().unwrap();
+            let pid = p_rb.load(Ordering::Relaxed);
             let mut buf = [0u8; 1];
             match kpm::read_memory(pid, addr, &mut buf) {
                 Ok(()) => Ok(Some(buf[0] as i8)),
@@ -1693,7 +1929,7 @@ fn setup_environment(
     hmem.set(
         "read_short",
         lua.create_function(move |_lua, addr: u64| {
-            let pid = *p_rs.lock().unwrap();
+            let pid = p_rs.load(Ordering::Relaxed);
             let mut buf = [0u8; 2];
             match kpm::read_memory(pid, addr, &mut buf) {
                 Ok(()) => Ok(Some(i16::from_le_bytes(buf))),
@@ -1706,7 +1942,7 @@ fn setup_environment(
     hmem.set(
         "read_int",
         lua.create_function(move |_lua, addr: u64| {
-            let pid = *p_ri.lock().unwrap();
+            let pid = p_ri.load(Ordering::Relaxed);
             let mut buf = [0u8; 4];
             match kpm::read_memory(pid, addr, &mut buf) {
                 Ok(()) => Ok(Some(i32::from_le_bytes(buf))),
@@ -1719,7 +1955,7 @@ fn setup_environment(
     hmem.set(
         "read_long",
         lua.create_function(move |_lua, addr: u64| {
-            let pid = *p_rl.lock().unwrap();
+            let pid = p_rl.load(Ordering::Relaxed);
             let mut buf = [0u8; 8];
             match kpm::read_memory(pid, addr, &mut buf) {
                 Ok(()) => Ok(Some(i64::from_le_bytes(buf))),
@@ -1732,7 +1968,7 @@ fn setup_environment(
     hmem.set(
         "read_float",
         lua.create_function(move |_lua, addr: u64| {
-            let pid = *p_rf.lock().unwrap();
+            let pid = p_rf.load(Ordering::Relaxed);
             let mut buf = [0u8; 4];
             match kpm::read_memory(pid, addr, &mut buf) {
                 Ok(()) => Ok(Some(f32::from_le_bytes(buf))),
@@ -1745,7 +1981,7 @@ fn setup_environment(
     hmem.set(
         "read_double",
         lua.create_function(move |_lua, addr: u64| {
-            let pid = *p_rd.lock().unwrap();
+            let pid = p_rd.load(Ordering::Relaxed);
             let mut buf = [0u8; 8];
             match kpm::read_memory(pid, addr, &mut buf) {
                 Ok(()) => Ok(Some(f64::from_le_bytes(buf))),
@@ -1758,7 +1994,7 @@ fn setup_environment(
     hmem.set(
         "read_float16",
         lua.create_function(move |_lua, addr: u64| {
-            let pid = *p_rf16.lock().unwrap();
+            let pid = p_rf16.load(Ordering::Relaxed);
             let mut buf = [0u8; 2];
             match kpm::read_memory(pid, addr, &mut buf) {
                 Ok(()) => {
@@ -1773,9 +2009,14 @@ fn setup_environment(
     let p_rbytes = target_pid.clone();
     hmem.set(
         "read_bytes",
-        lua.create_function(move |lua_ctx, (addr, len): (u64, usize)| {
-            let pid = *p_rbytes.lock().unwrap();
-            let mut buf = vec![0u8; len];
+        lua.create_function(move |lua_ctx, (addr, len): (u64, i64)| {
+            if len <= 0 || len as u128 > MAX_LUA_READ_BYTES as u128 {
+                return Err(mlua::Error::runtime(format!(
+                    "read_bytes length must be between 1 and {MAX_LUA_READ_BYTES} bytes"
+                )));
+            }
+            let pid = p_rbytes.load(Ordering::Relaxed);
+            let mut buf = vec![0u8; len as usize];
             match kpm::read_memory(pid, addr, &mut buf) {
                 Ok(()) => {
                     let s = lua_ctx.create_string(&buf)?;
@@ -1791,7 +2032,7 @@ fn setup_environment(
     hmem.set(
         "read_string",
         lua.create_function(move |_lua, (addr, max_len_opt): (u64, Option<usize>)| {
-            let pid = *p_rstr.lock().unwrap();
+            let pid = p_rstr.load(Ordering::Relaxed);
             let max_len = max_len_opt.unwrap_or(256).min(65536);
             let mut buf = vec![0u8; max_len];
             match kpm::read_memory(pid, addr, &mut buf) {
@@ -1808,7 +2049,7 @@ fn setup_environment(
     // Read direct 64-bit pointer address
     let p_rptr64 = target_pid.clone();
     let read_ptr_fn = lua.create_function(move |_lua, addr: u64| {
-        let pid = *p_rptr64.lock().unwrap();
+        let pid = p_rptr64.load(Ordering::Relaxed);
         let mut buf = [0u8; 8];
         match kpm::read_memory(pid, addr, &mut buf) {
             Ok(()) => Ok(Some(u64::from_le_bytes(buf))),
@@ -1822,7 +2063,7 @@ fn setup_environment(
     hmem.set(
         "read",
         lua.create_function(move |_lua, (addr, type_str): (u64, String)| {
-            let pid = *p_read.lock().unwrap();
+            let pid = p_read.load(Ordering::Relaxed);
             if let Ok(vtype) = ValueType::from_str(&type_str) {
                 let mut buf = vec![0u8; vtype.size()];
                 match kpm::read_memory(pid, addr, &mut buf) {
@@ -1832,28 +2073,11 @@ fn setup_environment(
             } else if let Ok(otype) = ObscuredType::from_str(&type_str) {
                 let mut buf = vec![0u8; otype.size()];
                 match kpm::read_memory(pid, addr, &mut buf) {
-                    Ok(()) => match otype {
-                        ObscuredType::ObscuredInt => {
-                            let k = u32::from_le_bytes(buf[..4].try_into().unwrap());
-                            let v = u32::from_le_bytes(buf[4..8].try_into().unwrap());
-                            Ok(Some(((k ^ v) as i32).to_string()))
-                        }
-                        ObscuredType::ObscuredFloat => {
-                            let k = u32::from_le_bytes(buf[..4].try_into().unwrap());
-                            let v = u32::from_le_bytes(buf[4..8].try_into().unwrap());
-                            Ok(Some(f32::from_bits(k ^ v).to_string()))
-                        }
-                        ObscuredType::ObscuredDouble => {
-                            let k = u64::from_le_bytes(buf[..8].try_into().unwrap());
-                            let v = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-                            Ok(Some(f64::from_bits(k ^ v).to_string()))
-                        }
-                        ObscuredType::ObscuredLong => {
-                            let k = u64::from_le_bytes(buf[..8].try_into().unwrap());
-                            let v = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-                            Ok(Some(((k ^ v) as i64).to_string()))
-                        }
-                    },
+                    Ok(()) => {
+                        let decoded =
+                            decode_obscured_bytes(&buf, otype).map_err(mlua::Error::runtime)?;
+                        Ok(Some(decoded))
+                    }
                     Err(_) => Ok(None),
                 }
             } else if type_str.eq_ignore_ascii_case("big_double")
@@ -1862,15 +2086,9 @@ fn setup_environment(
                 let mut buf = [0u8; 16];
                 match kpm::read_memory(pid, addr, &mut buf) {
                     Ok(()) => {
-                        let m = f64::from_le_bytes(buf[..8].try_into().unwrap());
-                        let exp32 = i32::from_le_bytes(buf[8..12].try_into().unwrap());
-                        let upper = u32::from_le_bytes(buf[12..16].try_into().unwrap());
-                        if upper == 0 && exp32 != 0 {
-                            Ok(Some(format!("{m}e{exp32}")))
-                        } else {
-                            let exp64 = i64::from_le_bytes(buf[8..16].try_into().unwrap());
-                            Ok(Some(format!("{m}e{exp64}")))
-                        }
+                        let decoded =
+                            decode_big_double_bytes(&buf).map_err(mlua::Error::runtime)?;
+                        Ok(Some(decoded))
                     }
                     Err(_) => Ok(None),
                 }
@@ -1885,7 +2103,7 @@ fn setup_environment(
     hmem.set(
         "write_byte",
         lua.create_function(move |_lua, (addr, val): (u64, i8)| {
-            let pid = *p_wb.lock().unwrap();
+            let pid = p_wb.load(Ordering::Relaxed);
             let bytes = [val as u8];
             Ok(editor::write_raw_bytes(pid, addr, &bytes).is_ok())
         })?,
@@ -1895,7 +2113,7 @@ fn setup_environment(
     hmem.set(
         "write_short",
         lua.create_function(move |_lua, (addr, val): (u64, i16)| {
-            let pid = *p_ws.lock().unwrap();
+            let pid = p_ws.load(Ordering::Relaxed);
             let bytes = val.to_le_bytes();
             Ok(editor::write_raw_bytes(pid, addr, &bytes).is_ok())
         })?,
@@ -1905,7 +2123,7 @@ fn setup_environment(
     hmem.set(
         "write_int",
         lua.create_function(move |_lua, (addr, val): (u64, i32)| {
-            let pid = *p_wi.lock().unwrap();
+            let pid = p_wi.load(Ordering::Relaxed);
             let bytes = val.to_le_bytes();
             Ok(editor::write_raw_bytes(pid, addr, &bytes).is_ok())
         })?,
@@ -1915,7 +2133,7 @@ fn setup_environment(
     hmem.set(
         "write_long",
         lua.create_function(move |_lua, (addr, val): (u64, i64)| {
-            let pid = *p_wl.lock().unwrap();
+            let pid = p_wl.load(Ordering::Relaxed);
             let bytes = val.to_le_bytes();
             Ok(editor::write_raw_bytes(pid, addr, &bytes).is_ok())
         })?,
@@ -1925,7 +2143,7 @@ fn setup_environment(
     hmem.set(
         "write_float",
         lua.create_function(move |_lua, (addr, val): (u64, f32)| {
-            let pid = *p_wf.lock().unwrap();
+            let pid = p_wf.load(Ordering::Relaxed);
             let bytes = val.to_le_bytes();
             Ok(editor::write_raw_bytes(pid, addr, &bytes).is_ok())
         })?,
@@ -1935,7 +2153,7 @@ fn setup_environment(
     hmem.set(
         "write_double",
         lua.create_function(move |_lua, (addr, val): (u64, f64)| {
-            let pid = *p_wd.lock().unwrap();
+            let pid = p_wd.load(Ordering::Relaxed);
             let bytes = val.to_le_bytes();
             Ok(editor::write_raw_bytes(pid, addr, &bytes).is_ok())
         })?,
@@ -1945,7 +2163,7 @@ fn setup_environment(
     hmem.set(
         "write_float16",
         lua.create_function(move |_lua, (addr, val): (u64, f32)| {
-            let pid = *p_wf16.lock().unwrap();
+            let pid = p_wf16.load(Ordering::Relaxed);
             let h = f32_to_f16(val);
             let bytes = h.to_le_bytes();
             Ok(editor::write_raw_bytes(pid, addr, &bytes).is_ok())
@@ -1956,7 +2174,7 @@ fn setup_environment(
     hmem.set(
         "write_bytes",
         lua.create_function(move |_lua, (addr, bytes_str): (u64, mlua::LuaString)| {
-            let pid = *p_wbytes.lock().unwrap();
+            let pid = p_wbytes.load(Ordering::Relaxed);
             let raw_bytes = bytes_str.as_bytes();
             Ok(editor::write_raw_bytes(pid, addr, &raw_bytes).is_ok())
         })?,
@@ -1968,7 +2186,7 @@ fn setup_environment(
         "write_string",
         lua.create_function(
             move |_lua, (addr, s, zero_term_opt): (u64, String, Option<bool>)| {
-                let pid = *p_wstr.lock().unwrap();
+                let pid = p_wstr.load(Ordering::Relaxed);
                 let mut bytes = s.into_bytes();
                 if zero_term_opt.unwrap_or(true) {
                     bytes.push(0);
@@ -1981,7 +2199,7 @@ fn setup_environment(
     // Write direct 64-bit pointer address
     let p_wptr64 = target_pid.clone();
     let write_ptr_fn = lua.create_function(move |_lua, (addr, target): (u64, u64)| {
-        let pid = *p_wptr64.lock().unwrap();
+        let pid = p_wptr64.load(Ordering::Relaxed);
         let bytes = target.to_le_bytes();
         Ok(editor::write_raw_bytes(pid, addr, &bytes).is_ok())
     })?;
@@ -1992,7 +2210,7 @@ fn setup_environment(
     hmem.set(
         "write",
         lua.create_function(move |_lua, (addr, val, type_str): (u64, String, String)| {
-            let pid = *p_write.lock().unwrap();
+            let pid = p_write.load(Ordering::Relaxed);
             if let Ok(vtype) = ValueType::from_str(&type_str) {
                 Ok(editor::write_value(pid, addr, &val, vtype).is_ok())
             } else if let Ok(otype) = ObscuredType::from_str(&type_str) {
@@ -2012,7 +2230,7 @@ fn setup_environment(
     hmem.set(
         "write_obscured",
         lua.create_function(move |_lua, (addr, val, type_str): (u64, String, String)| {
-            let pid = *p_wobs.lock().unwrap();
+            let pid = p_wobs.load(Ordering::Relaxed);
             let Ok(otype) = ObscuredType::from_str(&type_str) else {
                 return Ok(false);
             };
@@ -2024,7 +2242,7 @@ fn setup_environment(
     hmem.set(
         "write_big_double",
         lua.create_function(move |_lua, (addr, val): (u64, String)| {
-            let pid = *p_wbig.lock().unwrap();
+            let pid = p_wbig.load(Ordering::Relaxed);
             Ok(editor::write_big_double(pid, addr, &val).is_ok())
         })?,
     )?;
@@ -2034,7 +2252,7 @@ fn setup_environment(
     hmem.set(
         "batch_write",
         lua.create_function(move |_lua, writes_table: mlua::Table| {
-            let pid = *p_bw.lock().unwrap();
+            let pid = p_bw.load(Ordering::Relaxed);
             let mut writes = Vec::new();
             for item in writes_table.sequence_values::<mlua::Table>() {
                 let item = item?;
@@ -2063,7 +2281,7 @@ fn setup_environment(
     hmem.set(
         "freeze",
         lua.create_function(move |_lua, (addr, val, type_str): (u64, String, String)| {
-            let pid = *p_fz.lock().unwrap();
+            let pid = p_fz.load(Ordering::Relaxed);
             let Ok(vtype) = ValueType::from_str(&type_str) else {
                 return Ok(false);
             };
@@ -2077,7 +2295,7 @@ fn setup_environment(
     hmem.set(
         "unfreeze",
         lua.create_function(move |_lua, addr: u64| {
-            let pid = *p_unfz.lock().unwrap();
+            let pid = p_unfz.load(Ordering::Relaxed);
             Ok(editor::get_freeze_engine().unfreeze(pid, addr))
         })?,
     )?;
@@ -2091,7 +2309,7 @@ fn setup_environment(
     hmem.set(
         "is_frozen",
         lua.create_function(move |_lua, addr: u64| {
-            let pid = *p_isfz.lock().unwrap();
+            let pid = p_isfz.load(Ordering::Relaxed);
             Ok(editor::get_freeze_engine().is_frozen(pid, addr))
         })?,
     )?;
@@ -2101,7 +2319,7 @@ fn setup_environment(
     hmem.set(
         "get_maps",
         lua.create_function(move |lua_ctx, opts_table: Option<mlua::Table>| {
-            let pid = *p_maps.lock().unwrap();
+            let pid = p_maps.load(Ordering::Relaxed);
             let mut opts = maps::MapsOptions::default();
             let mut filter_types: Vec<String> = Vec::new();
             let mut custom_filter: Option<String> = None;
@@ -2128,7 +2346,7 @@ fn setup_environment(
             }
 
             let parsed = maps::parse_maps(pid, &opts).map_err(mlua::Error::runtime)?;
-            let filtered = maps::filter_regions(&parsed, &filter_types, custom_filter);
+            let filtered = maps::filter_regions(&parsed, &filter_types, custom_filter.as_deref());
 
             let res_table = lua_ctx.create_table()?;
             for (idx, r) in filtered.iter().enumerate() {
@@ -2150,7 +2368,7 @@ fn setup_environment(
     hmem.set(
         "get_module_base",
         lua.create_function(move |_lua, (mod_name, pid_opt): (String, Option<u32>)| {
-            let pid = pid_opt.unwrap_or_else(|| *p_mod.lock().unwrap());
+            let pid = pid_opt.unwrap_or_else(|| p_mod.load(Ordering::Relaxed));
             match maps::get_module_base(pid, &mod_name) {
                 Ok(base) if base > 0 => Ok(Some(base)),
                 _ => Ok(None),
@@ -2164,50 +2382,8 @@ fn setup_environment(
         "resolve_pointer",
         lua.create_function(
             move |_lua, (base_val, offsets_table): (mlua::Value, mlua::Table)| {
-                let pid = *p_ptr.lock().unwrap();
-                let base_addr: u64 = match base_val {
-                    mlua::Value::Integer(i) => i as u64,
-                    mlua::Value::Number(n) => n as u64,
-                    mlua::Value::String(s) => {
-                        let s_str = s.to_str()?;
-                        if let Some(hex) = s_str
-                            .strip_prefix("0x")
-                            .or_else(|| s_str.strip_prefix("0X"))
-                        {
-                            u64::from_str_radix(hex, 16).map_err(mlua::Error::runtime)?
-                        } else if s_str.chars().all(|c| c.is_ascii_digit()) {
-                            s_str.parse::<u64>().map_err(mlua::Error::runtime)?
-                        } else {
-                            maps::get_module_base(pid, &s_str).map_err(mlua::Error::runtime)?
-                        }
-                    }
-                    _ => return Err(mlua::Error::runtime("Invalid base address type")),
-                };
-
-                let mut offsets = Vec::new();
-                for val in offsets_table.sequence_values::<mlua::Value>() {
-                    let v = val?;
-                    match v {
-                        mlua::Value::Integer(i) => offsets.push(i),
-                        mlua::Value::Number(n) => offsets.push(n as i64),
-                        mlua::Value::String(s) => {
-                            let s_str = s.to_str()?;
-                            if let Some(hex) = s_str
-                                .strip_prefix("0x")
-                                .or_else(|| s_str.strip_prefix("0X"))
-                            {
-                                let u =
-                                    i64::from_str_radix(hex, 16).map_err(mlua::Error::runtime)?;
-                                offsets.push(u);
-                            } else {
-                                let i = s_str.parse::<i64>().map_err(mlua::Error::runtime)?;
-                                offsets.push(i);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-
+                let pid = p_ptr.load(Ordering::Relaxed);
+                let (base_addr, offsets) = parse_base_and_offsets(pid, base_val, &offsets_table)?;
                 editor::resolve_pointer_chain(pid, base_addr, &offsets)
                     .map_err(mlua::Error::runtime)
             },
@@ -2219,50 +2395,8 @@ fn setup_environment(
         "read_pointer",
         lua.create_function(
             move |_lua, (base_val, offsets_table, type_str): (mlua::Value, mlua::Table, String)| {
-                let pid = *p_rptr.lock().unwrap();
-                let base_addr: u64 = match base_val {
-                    mlua::Value::Integer(i) => i as u64,
-                    mlua::Value::Number(n) => n as u64,
-                    mlua::Value::String(s) => {
-                        let s_str = s.to_str()?;
-                        if let Some(hex) = s_str
-                            .strip_prefix("0x")
-                            .or_else(|| s_str.strip_prefix("0X"))
-                        {
-                            u64::from_str_radix(hex, 16).map_err(mlua::Error::runtime)?
-                        } else if s_str.chars().all(|c| c.is_ascii_digit()) {
-                            s_str.parse::<u64>().map_err(mlua::Error::runtime)?
-                        } else {
-                            maps::get_module_base(pid, &s_str).map_err(mlua::Error::runtime)?
-                        }
-                    }
-                    _ => return Err(mlua::Error::runtime("Invalid base address type")),
-                };
-
-                let mut offsets = Vec::new();
-                for val in offsets_table.sequence_values::<mlua::Value>() {
-                    let v = val?;
-                    match v {
-                        mlua::Value::Integer(i) => offsets.push(i),
-                        mlua::Value::Number(n) => offsets.push(n as i64),
-                        mlua::Value::String(s) => {
-                            let s_str = s.to_str()?;
-                            if let Some(hex) = s_str
-                                .strip_prefix("0x")
-                                .or_else(|| s_str.strip_prefix("0X"))
-                            {
-                                let u =
-                                    i64::from_str_radix(hex, 16).map_err(mlua::Error::runtime)?;
-                                offsets.push(u);
-                            } else {
-                                let i = s_str.parse::<i64>().map_err(mlua::Error::runtime)?;
-                                offsets.push(i);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-
+                let pid = p_rptr.load(Ordering::Relaxed);
+                let (base_addr, offsets) = parse_base_and_offsets(pid, base_val, &offsets_table)?;
                 let vtype = ValueType::from_str(&type_str).map_err(mlua::Error::runtime)?;
                 editor::read_pointer_value(pid, base_addr, &offsets, vtype)
                     .map_err(mlua::Error::runtime)
@@ -2281,50 +2415,8 @@ fn setup_environment(
                 String,
                 String,
             )| {
-                let pid = *p_wptr.lock().unwrap();
-                let base_addr: u64 = match base_val {
-                    mlua::Value::Integer(i) => i as u64,
-                    mlua::Value::Number(n) => n as u64,
-                    mlua::Value::String(s) => {
-                        let s_str = s.to_str()?;
-                        if let Some(hex) = s_str
-                            .strip_prefix("0x")
-                            .or_else(|| s_str.strip_prefix("0X"))
-                        {
-                            u64::from_str_radix(hex, 16).map_err(mlua::Error::runtime)?
-                        } else if s_str.chars().all(|c| c.is_ascii_digit()) {
-                            s_str.parse::<u64>().map_err(mlua::Error::runtime)?
-                        } else {
-                            maps::get_module_base(pid, &s_str).map_err(mlua::Error::runtime)?
-                        }
-                    }
-                    _ => return Err(mlua::Error::runtime("Invalid base address type")),
-                };
-
-                let mut offsets = Vec::new();
-                for val in offsets_table.sequence_values::<mlua::Value>() {
-                    let v = val?;
-                    match v {
-                        mlua::Value::Integer(i) => offsets.push(i),
-                        mlua::Value::Number(n) => offsets.push(n as i64),
-                        mlua::Value::String(s) => {
-                            let s_str = s.to_str()?;
-                            if let Some(hex) = s_str
-                                .strip_prefix("0x")
-                                .or_else(|| s_str.strip_prefix("0X"))
-                            {
-                                let u =
-                                    i64::from_str_radix(hex, 16).map_err(mlua::Error::runtime)?;
-                                offsets.push(u);
-                            } else {
-                                let i = s_str.parse::<i64>().map_err(mlua::Error::runtime)?;
-                                offsets.push(i);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-
+                let pid = p_wptr.load(Ordering::Relaxed);
+                let (base_addr, offsets) = parse_base_and_offsets(pid, base_val, &offsets_table)?;
                 let vtype = ValueType::from_str(&type_str).map_err(mlua::Error::runtime)?;
                 editor::write_pointer_value(pid, base_addr, &offsets, &val_str, vtype)
                     .map_err(mlua::Error::runtime)?;
@@ -2338,7 +2430,7 @@ fn setup_environment(
     hmem.set(
         "read_xor",
         lua.create_function(move |_lua, (addr, key, type_str): (u64, u64, String)| {
-            let pid = *p_rxor.lock().unwrap();
+            let pid = p_rxor.load(Ordering::Relaxed);
             let vtype = ValueType::from_str(&type_str).map_err(mlua::Error::runtime)?;
             editor::read_xor_value(pid, addr, key, vtype).map_err(mlua::Error::runtime)
         })?,
@@ -2349,7 +2441,7 @@ fn setup_environment(
         "write_xor",
         lua.create_function(
             move |_lua, (addr, val, key, type_str): (u64, String, u64, String)| {
-                let pid = *p_wxor.lock().unwrap();
+                let pid = p_wxor.load(Ordering::Relaxed);
                 let vtype = ValueType::from_str(&type_str).map_err(mlua::Error::runtime)?;
                 editor::write_xor_value(pid, addr, &val, key, vtype)
                     .map_err(mlua::Error::runtime)?;
@@ -2363,32 +2455,15 @@ fn setup_environment(
     hmem.set(
         "read_obscured",
         lua.create_function(move |_lua, (addr, type_str): (u64, String)| {
-            let pid = *p_robs_dir.lock().unwrap();
+            let pid = p_robs_dir.load(Ordering::Relaxed);
             let otype = ObscuredType::from_str(&type_str).map_err(mlua::Error::runtime)?;
             let mut buf = vec![0u8; otype.size()];
             match kpm::read_memory(pid, addr, &mut buf) {
-                Ok(()) => match otype {
-                    ObscuredType::ObscuredInt => {
-                        let k = u32::from_le_bytes(buf[..4].try_into().unwrap());
-                        let v = u32::from_le_bytes(buf[4..8].try_into().unwrap());
-                        Ok(Some(((k ^ v) as i32).to_string()))
-                    }
-                    ObscuredType::ObscuredFloat => {
-                        let k = u32::from_le_bytes(buf[..4].try_into().unwrap());
-                        let v = u32::from_le_bytes(buf[4..8].try_into().unwrap());
-                        Ok(Some(f32::from_bits(k ^ v).to_string()))
-                    }
-                    ObscuredType::ObscuredDouble => {
-                        let k = u64::from_le_bytes(buf[..8].try_into().unwrap());
-                        let v = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-                        Ok(Some(f64::from_bits(k ^ v).to_string()))
-                    }
-                    ObscuredType::ObscuredLong => {
-                        let k = u64::from_le_bytes(buf[..8].try_into().unwrap());
-                        let v = u64::from_le_bytes(buf[8..16].try_into().unwrap());
-                        Ok(Some(((k ^ v) as i64).to_string()))
-                    }
-                },
+                Ok(()) => {
+                    let decoded =
+                        decode_obscured_bytes(&buf, otype).map_err(mlua::Error::runtime)?;
+                    Ok(Some(decoded))
+                }
                 Err(_) => Ok(None),
             }
         })?,
@@ -2475,12 +2550,12 @@ fn setup_environment(
                 Option<String>,
                 Option<mlua::Table>,
             )| {
-                let pid = *p_search.lock().unwrap();
+                let pid = p_search.load(Ordering::Relaxed);
                 let vtypes = ValueType::from_multi_str(&type_str).map_err(mlua::Error::runtime)?;
-                let op = op_str
-                    .as_deref()
-                    .and_then(|s| ScanOperator::from_str(s).ok())
-                    .unwrap_or(ScanOperator::Equal);
+                let op = match op_str.as_deref().map(str::trim) {
+                    None | Some("") => ScanOperator::Equal,
+                    Some(s) => ScanOperator::from_str(s).map_err(mlua::Error::runtime)?,
+                };
 
                 let regions = match regions_opt {
                     Some(t) => lua_table_to_regions(&t)?,
@@ -2511,7 +2586,7 @@ fn setup_environment(
                 String,
                 Option<mlua::Table>,
             )| {
-                let pid = *p_srange.lock().unwrap();
+                let pid = p_srange.load(Ordering::Relaxed);
                 let vtypes = ValueType::from_multi_str(&type_str).map_err(mlua::Error::runtime)?;
                 let regions = match regions_opt {
                     Some(t) => lua_table_to_regions(&t)?,
@@ -2541,8 +2616,8 @@ fn setup_environment(
                 String,
                 Option<mlua::Table>,
             )| {
-                let pid = *p_sgroup.lock().unwrap();
-                let vtype = ValueType::from_str(&type_str).unwrap_or(ValueType::Int);
+                let pid = p_sgroup.load(Ordering::Relaxed);
+                let vtype = ValueType::from_str(&type_str).map_err(mlua::Error::runtime)?;
                 let regions = match regions_opt {
                     Some(t) => lua_table_to_regions(&t)?,
                     None => {
@@ -2571,7 +2646,7 @@ fn setup_environment(
                 String,
                 Option<mlua::Table>,
             )| {
-                let pid = *p_sobs.lock().unwrap();
+                let pid = p_sobs.load(Ordering::Relaxed);
                 let otype = ObscuredType::from_str(&obscured_str).map_err(mlua::Error::runtime)?;
                 let regions = match regions_opt {
                     Some(t) => lua_table_to_regions(&t)?,
@@ -2600,7 +2675,7 @@ fn setup_environment(
                 String,
                 Option<mlua::Table>,
             )| {
-                let pid = *p_sbig.lock().unwrap();
+                let pid = p_sbig.load(Ordering::Relaxed);
                 let regions = match regions_opt {
                     Some(t) => lua_table_to_regions(&t)?,
                     None => {
@@ -2624,14 +2699,14 @@ fn setup_environment(
         "refine",
         lua.create_function(
             move |lua_ctx, (session_id, val_str, op_str): (String, String, Option<String>)| {
-                let pid = *p_refine.lock().unwrap();
+                let pid = p_refine.load(Ordering::Relaxed);
                 let session = get_session(&session_id)
                     .ok_or_else(|| mlua::Error::runtime("Session not found"))?;
 
-                let op = op_str
-                    .as_deref()
-                    .and_then(|s| ScanOperator::from_str(s).ok())
-                    .unwrap_or(ScanOperator::Equal);
+                let op = match op_str.as_deref().map(str::trim) {
+                    None | Some("") => ScanOperator::Equal,
+                    Some(s) => ScanOperator::from_str(s).map_err(mlua::Error::runtime)?,
+                };
 
                 let filtered = scanner::filter_matches(pid, &session, &val_str, op)
                     .map_err(mlua::Error::runtime)?;
@@ -2647,7 +2722,7 @@ fn setup_environment(
         "refine_range",
         lua.create_function(
             move |lua_ctx, (session_id, min_str, max_str): (String, String, String)| {
-                let pid = *p_rrange.lock().unwrap();
+                let pid = p_rrange.load(Ordering::Relaxed);
                 let session = get_session(&session_id)
                     .ok_or_else(|| mlua::Error::runtime("Session not found"))?;
 
@@ -2665,7 +2740,7 @@ fn setup_environment(
         "refine_obscured",
         lua.create_function(
             move |lua_ctx, (session_id, val_str, obscured_str): (String, String, String)| {
-                let pid = *p_robs.lock().unwrap();
+                let pid = p_robs.load(Ordering::Relaxed);
                 let session = get_session(&session_id)
                     .ok_or_else(|| mlua::Error::runtime("Session not found"))?;
 
@@ -2684,7 +2759,7 @@ fn setup_environment(
     hmem.set(
         "refine_big_double",
         lua.create_function(move |lua_ctx, (session_id, val_str): (String, String)| {
-            let pid = *p_rbig.lock().unwrap();
+            let pid = p_rbig.load(Ordering::Relaxed);
             let session = get_session(&session_id)
                 .ok_or_else(|| mlua::Error::runtime("Session not found"))?;
 
@@ -2726,7 +2801,7 @@ fn setup_environment(
                 String,
                 Option<mlua::Table>,
             )| {
-                let pid = *p_spat.lock().unwrap();
+                let pid = p_spat.load(Ordering::Relaxed);
                 let pattern = parse_aob_pattern(&pattern_str).map_err(mlua::Error::runtime)?;
                 let regions = match regions_opt {
                     Some(t) => lua_table_to_regions(&t)?,
@@ -2815,10 +2890,14 @@ fn setup_environment(
     let p_cpm = target_pid.clone();
     hmem.set(
         "copy_memory",
-        lua.create_function(move |_lua, (from_addr, to_addr, size): (u64, u64, usize)| {
-            let pid = *p_cpm.lock().unwrap();
-            let max_size = size.min(10 * 1024 * 1024);
-            let mut buf = vec![0u8; max_size];
+        lua.create_function(move |_lua, (from_addr, to_addr, size): (u64, u64, i64)| {
+            if size <= 0 || size as u128 > MAX_LUA_COPY_BYTES as u128 {
+                return Err(mlua::Error::runtime(format!(
+                    "copy_memory size must be between 1 and {MAX_LUA_COPY_BYTES} bytes"
+                )));
+            }
+            let pid = p_cpm.load(Ordering::Relaxed);
+            let mut buf = vec![0u8; size as usize];
             if kpm::read_memory(pid, from_addr, &mut buf).is_err() {
                 return Ok(false);
             }
@@ -2845,7 +2924,7 @@ fn setup_environment(
                 if to_addr <= from_addr {
                     return Ok(false);
                 }
-                let pid = *p_dmp.lock().unwrap_or_else(|e| e.into_inner());
+                let pid = p_dmp.load(Ordering::Relaxed);
                 let total_size = ((to_addr - from_addr) as usize).min(DUMP_MEMORY_MAX_BYTES);
                 let file = match open_safe_dump_file(&target_path) {
                     Ok(f) => f,
@@ -2860,19 +2939,30 @@ fn setup_environment(
                 let mut offset = 0usize;
                 while offset < total_size {
                     if is_script_cancelled() {
+                        drop(writer);
+                        let _ = std::fs::remove_file(&target_path);
                         return Err(mlua::Error::runtime("Script execution stopped by user"));
                     }
                     let read_len = (total_size - offset).min(buf.len());
                     let cur_addr = from_addr.saturating_add(offset as u64);
                     if kpm::read_memory(pid, cur_addr, &mut buf[..read_len]).is_err() {
+                        drop(writer);
+                        let _ = std::fs::remove_file(&target_path);
                         return Ok(false);
                     }
                     if writer.write_all(&buf[..read_len]).is_err() {
+                        drop(writer);
+                        let _ = std::fs::remove_file(&target_path);
                         return Ok(false);
                     }
                     offset += read_len;
                 }
-                Ok(writer.flush().is_ok())
+                if writer.flush().is_err() {
+                    drop(writer);
+                    let _ = std::fs::remove_file(&target_path);
+                    return Ok(false);
+                }
+                Ok(true)
             },
         )?,
     )?;
@@ -2883,7 +2973,7 @@ fn setup_environment(
         "enum_regions",
         lua.create_function(
             move |lua_ctx, (writable_only, exec_only): (Option<bool>, Option<bool>)| {
-                let pid = *p_enum.lock().unwrap_or_else(|e| e.into_inner());
+                let pid = p_enum.load(Ordering::Relaxed);
                 let mut flags = 0u32;
                 if writable_only.unwrap_or(false) {
                     flags |= kpm::HMKPM_ENUM_FLAG_WRITABLE_ONLY;
@@ -2899,12 +2989,7 @@ fn setup_environment(
                     let w = (e.flags & kpm::HMKPM_REGION_FLAG_WRITE) != 0;
                     let x = (e.flags & kpm::HMKPM_REGION_FLAG_EXEC) != 0;
                     let has_block = (e.flags & kpm::HMKPM_REGION_FLAG_HAS_BLOCK) != 0;
-                    let perms = format!(
-                        "{}{}{}p",
-                        if r { 'r' } else { '-' },
-                        if w { 'w' } else { '-' },
-                        if x { 'x' } else { '-' }
-                    );
+                    let perms = maps::format_perms_ascii(r, w, x, false);
                     t.set("start", e.start_va)?;
                     t.set("end", e.start_va.saturating_add(e.size))?;
                     t.set("size", e.size)?;
@@ -2932,7 +3017,7 @@ fn setup_environment(
                 Option<bool>,
                 Option<bool>,
             )| {
-                let pid = *p_vmas.lock().unwrap_or_else(|e| e.into_inner());
+                let pid = p_vmas.load(Ordering::Relaxed);
                 let mut flags = 0u32;
                 if writable_only.unwrap_or(false) {
                     flags |= kpm::HMKPM_ENUM_VMA_FLAG_WRITABLE_ONLY;
@@ -2954,13 +3039,7 @@ fn setup_environment(
                     let w = (e.flags & kpm::HMKPM_VMA_FLAG_WRITE) != 0;
                     let x = (e.flags & kpm::HMKPM_VMA_FLAG_EXEC) != 0;
                     let s = (e.flags & kpm::HMKPM_VMA_FLAG_SHARED) != 0;
-                    let perms = format!(
-                        "{}{}{}{}",
-                        if r { 'r' } else { '-' },
-                        if w { 'w' } else { '-' },
-                        if x { 'x' } else { '-' },
-                        if s { 's' } else { 'p' }
-                    );
+                    let perms = maps::format_perms_ascii(r, w, x, s);
                     t.set("start", e.start_va)?;
                     t.set("end", e.end_va)?;
                     t.set("size", e.end_va.saturating_sub(e.start_va))?;
@@ -3137,9 +3216,7 @@ fn setup_environment(
         "is_vpn",
         lua.create_function(|_lua, ()| {
             let is_vpn = std::fs::read_to_string("/proc/net/dev")
-                .map(|s| {
-                    s.contains("tun") || s.contains("ppp") || s.contains("p2p") || s.contains("tap")
-                })
+                .map(|s| has_vpn_interface(&s))
                 .unwrap_or(false);
             Ok(is_vpn)
         })?,
@@ -3160,15 +3237,29 @@ fn setup_environment(
 
         -- String Utilities
         string.split = function(str, sep)
+            local s = tostring(str)
             if not sep or sep == "" then
                 local t = {}
-                for i = 1, #str do t[i] = str:sub(i, i) end
+                for i = 1, #s do t[i] = s:sub(i, i) end
                 return t
             end
+            local d = tostring(sep)
             local t = {}
-            local pattern = string.format("([^%s]+)", sep)
-            for s in string.gmatch(str, pattern) do
-                t[#t + 1] = s
+            local pos = 1
+            while true do
+                local start_idx, end_idx = s:find(d, pos, true)
+                if not start_idx then
+                    local tail = s:sub(pos)
+                    if tail ~= "" then
+                        t[#t + 1] = tail
+                    end
+                    break
+                end
+                local part = s:sub(pos, start_idx - 1)
+                if part ~= "" then
+                    t[#t + 1] = part
+                end
+                pos = end_idx + 1
             end
             return t
         end
@@ -3310,6 +3401,7 @@ fn setup_environment(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -3846,5 +3938,102 @@ mod tests {
         assert_eq!(captured[0][0], CANVAS_MODE_REPLACE);
         let cmd_count = u16::from_le_bytes([captured[0][1], captured[0][2]]);
         assert_eq!(cmd_count, 4);
+    }
+
+    #[test]
+    fn test_lua_read_bytes_and_copy_memory_bounds() {
+        let _guard = TEST_GLOBAL_STATE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let res_neg = run_script(
+            1234,
+            "return hmem.read_bytes(0x1000, -4)",
+            Arc::new(NoOpUiCallback),
+        );
+        assert!(!res_neg.success);
+        let res_big = run_script(
+            1234,
+            "return hmem.read_bytes(0x1000, 10485761)",
+            Arc::new(NoOpUiCallback),
+        );
+        assert!(!res_big.success);
+        let res_copy_neg = run_script(
+            1234,
+            "return hmem.copy_memory(0x1000, 0x2000, -1)",
+            Arc::new(NoOpUiCallback),
+        );
+        assert!(!res_copy_neg.success);
+    }
+
+    #[test]
+    fn test_lua_search_validation_errors() {
+        let _guard = TEST_GLOBAL_STATE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let res_group = run_script(
+            1234,
+            r#"return hmem.search_group("s1", "1;2", "invalid_type", {})"#,
+            Arc::new(NoOpUiCallback),
+        );
+        assert!(!res_group.success);
+
+        let res_op = run_script(
+            1234,
+            r#"return hmem.search("s2", "42", "int", "bogus_op", {})"#,
+            Arc::new(NoOpUiCallback),
+        );
+        assert!(!res_op.success);
+    }
+
+    #[test]
+    fn test_lua_string_split_literal_metacharacters() {
+        let _guard = TEST_GLOBAL_STATE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let res = run_script(
+            1234,
+            r#"
+            local a = string.split("a.b.c", ".")
+            local b = string.split("x%y%z", "%")
+            local c = string.split("m]n]o", "]")
+            return table.concat(a, "|") .. ";" .. table.concat(b, "|") .. ";" .. table.concat(c, "|")
+            "#,
+            Arc::new(NoOpUiCallback),
+        );
+        assert!(res.success, "unexpected error: {:?}", res.error);
+        assert_eq!(res.result.as_deref(), Some("a|b|c;x|y|z;m|n|o"));
+    }
+
+    #[test]
+    fn test_canvas_frame_buffer_respects_u16_max() {
+        let mut fb = CanvasFrameBuffer::new();
+        fb.begin_frame();
+        fb.count = u16::MAX;
+        let len_before = fb.packet.len();
+        assert!(
+            !fb.push_command(|buf| encode_canvas_line(buf, 0.0, 0.0, 1.0, 1.0, 1.0, 0xFFFFFFFF))
+        );
+        assert_eq!(fb.packet.len(), len_before);
+        let pkt = fb.take_flush_packet().expect("flush packet");
+        assert_eq!(u16::from_le_bytes([pkt[1], pkt[2]]), u16::MAX);
+    }
+
+    #[test]
+    fn test_has_vpn_interface_ignores_p2p_and_headers() {
+        let wifi_direct = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets
+  wlan0: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0
+  p2p0: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0
+  dummy_tun0: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0
+";
+        assert!(!has_vpn_interface(wifi_direct));
+
+        let with_tun = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets
+  tun0: 100 1 0 0 0 0 0 0 100 1 0 0 0 0 0 0
+";
+        assert!(has_vpn_interface(with_tun));
     }
 }

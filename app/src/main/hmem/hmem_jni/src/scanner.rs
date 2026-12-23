@@ -174,6 +174,187 @@ pub(crate) fn reserve_unknown_slots(counter: &AtomicUsize, requested: usize, cap
     }
 }
 
+/// Sorts matches by `(address, value_type)` and removes exact duplicates in place.
+#[inline]
+pub(crate) fn sort_and_dedup_matches(matches: &mut Vec<CompactMatch>) {
+    matches.sort_unstable_by(|a, b| {
+        a.address
+            .cmp(&b.address)
+            .then_with(|| a.value_type.cmp(&b.value_type))
+    });
+    matches.dedup_by(|a, b| a.address == b.address && a.value_type == b.value_type);
+}
+
+/// Runs a work-stealing V2P-filtered scan loop across 1..=8 scoped worker threads.
+fn run_parallel_scan_workers<F>(
+    pid: u32,
+    tasks: &[ScanTask],
+    min_step: usize,
+    panic_msg: &str,
+    process_block: F,
+) -> Result<Vec<CompactMatch>, String>
+where
+    F: Fn(&ScanTask, u64, &[u8], &mut Vec<usize>, &mut Vec<CompactMatch>) -> bool + Sync,
+{
+    if tasks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let worker_count = optimal_worker_count(tasks.len());
+    let next_task = AtomicUsize::new(0);
+
+    let run_one = || -> Result<Vec<CompactMatch>, String> {
+        let mut matches = Vec::new();
+        let mut offsets_buf = Vec::new();
+        let mut kpm_buf = kpm::KpmReadBuffer::with_capacity(CHUNK_SIZE);
+        let mut v2p = crate::v2p::V2pReader::new(pid)
+            .map_err(|e| format!("Failed to initialize V2P reader for PID {pid}: {e}"))?;
+
+        loop {
+            if is_scan_cancelled() {
+                return Err("Scan cancelled".to_string());
+            }
+            let task_idx = next_task.fetch_add(1, Ordering::Relaxed);
+            let Some(&task) = tasks.get(task_idx) else {
+                break;
+            };
+            let read_len = (task.read_end - task.read_start) as usize;
+            if read_len < min_step {
+                continue;
+            }
+            let present_ranges = v2p.get_present_ranges(
+                task.read_start,
+                task.read_end,
+                crate::v2p::PAGE_FLAG_PRESENT,
+            )?;
+
+            for (start_addr, end_addr) in present_ranges {
+                if is_scan_cancelled() {
+                    return Err("Scan cancelled".to_string());
+                }
+                if start_addr >= task.emit_end {
+                    break;
+                }
+                let range_len = (end_addr - start_addr) as usize;
+                if range_len < min_step {
+                    continue;
+                }
+                if let Ok(block_data) = kpm_buf.read(pid, start_addr, range_len)
+                    && !process_block(
+                        &task,
+                        start_addr,
+                        block_data,
+                        &mut offsets_buf,
+                        &mut matches,
+                    )
+                {
+                    return Ok(matches);
+                }
+            }
+        }
+        Ok(matches)
+    };
+
+    if worker_count <= 1 {
+        return run_one();
+    }
+
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            handles.push(s.spawn(run_one));
+        }
+        let mut all_matches = Vec::new();
+        for handle in handles {
+            let partial = handle.join().map_err(|_| panic_msg.to_string())??;
+            all_matches.extend(partial);
+        }
+        Ok(all_matches)
+    })
+}
+
+/// Iterates sorted match items in `64 KiB` batch windows within the same region, using V2P
+/// residency checks only when a window spans multiple pages to avoid failing whole sparse reads.
+fn for_each_filter_window<F>(
+    pid: u32,
+    items: &[CompactMatch],
+    max_step: usize,
+    mut on_item: F,
+) -> Result<(), String>
+where
+    F: FnMut(&CompactMatch, &[u8]),
+{
+    const BATCH_WINDOW: u64 = 65536;
+    let page_size = crate::v2p::system_page_size();
+    let mut kpm_buf = kpm::KpmReadBuffer::with_capacity(BATCH_WINDOW as usize + max_step);
+    let mut i = 0;
+
+    while i < items.len() {
+        if is_scan_cancelled() {
+            return Err("Scan cancelled".to_string());
+        }
+        let base = items[i].address;
+        let region_idx = items[i].region_idx;
+        let mut j = i;
+
+        while j < items.len()
+            && items[j].address < base + BATCH_WINDOW
+            && items[j].address >= base
+            && items[j].region_idx == region_idx
+        {
+            j += 1;
+        }
+
+        let max_addr = items[i..j].iter().map(|m| m.address).max().unwrap_or(base);
+        let block_len = (max_addr - base) as usize + max_step;
+        let same_page = (base / page_size)
+            == ((base.saturating_add(block_len as u64).saturating_sub(1)) / page_size);
+        let can_batch = same_page
+            || crate::v2p::is_page_present(pid, base, crate::v2p::PAGE_FLAG_PRESENT)
+                .unwrap_or(false)
+                && crate::v2p::is_page_present(
+                    pid,
+                    base.saturating_add(block_len as u64).saturating_sub(1),
+                    crate::v2p::PAGE_FLAG_PRESENT,
+                )
+                .unwrap_or(false);
+        let block_slice = if can_batch {
+            kpm_buf.read(pid, base, block_len).ok()
+        } else {
+            None
+        };
+
+        for m in &items[i..j] {
+            let step = m.value_type.size().max(max_step.min(16));
+            let mut single_buf = [0u8; 16];
+            let current_bytes = if let Some(block) = block_slice {
+                let off = (m.address - base) as usize;
+                if off + step <= block.len() {
+                    &block[off..off + step]
+                } else if off + m.value_type.size() <= block.len() {
+                    &block[off..block.len()]
+                } else {
+                    continue;
+                }
+            } else if step <= single_buf.len()
+                && kpm::read_memory(pid, m.address, &mut single_buf[..step]).is_ok()
+            {
+                &single_buf[..step]
+            } else if m.value_type.size() <= single_buf.len()
+                && m.value_type.size() < step
+                && kpm::read_memory(pid, m.address, &mut single_buf[..m.value_type.size()]).is_ok()
+            {
+                &single_buf[..m.value_type.size()]
+            } else {
+                continue;
+            };
+            on_item(m, current_bytes);
+        }
+
+        i = j;
+    }
+    Ok(())
+}
+
 /// Computes optimal worker thread count for a slice of work-stealing tasks.
 #[inline]
 fn optimal_worker_count(task_count: usize) -> usize {
@@ -815,134 +996,6 @@ fn try_kernel_scan_op(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn scan_regions_worker(
-    pid: u32,
-    tasks: &[ScanTask],
-    next_task: &AtomicUsize,
-    valid_targets: &[(ValueType, Vec<u8>)],
-    min_step: usize,
-    operator: ScanOperator,
-    unknown_count: &AtomicUsize,
-    unknown_cap_warned: &AtomicBool,
-) -> Result<Vec<CompactMatch>, String> {
-    let mut matches = Vec::new();
-    let mut offsets_buf: Vec<usize> = Vec::new();
-    let mut kpm_buf = kpm::KpmReadBuffer::with_capacity(CHUNK_SIZE);
-    let mut v2p = crate::v2p::V2pReader::new(pid)
-        .map_err(|e| format!("Failed to initialize V2P reader for PID {pid}: {e}"))?;
-
-    loop {
-        if is_scan_cancelled() {
-            return Err("Scan cancelled".to_string());
-        }
-        if operator == ScanOperator::Unknown
-            && unknown_count.load(Ordering::Acquire) >= MAX_UNKNOWN_SCAN_MATCHES
-        {
-            break;
-        }
-
-        let task_idx = next_task.fetch_add(1, Ordering::Relaxed);
-        let Some(&task) = tasks.get(task_idx) else {
-            break;
-        };
-
-        let read_len = (task.read_end - task.read_start) as usize;
-        if read_len < min_step {
-            continue;
-        }
-
-        let present_ranges = v2p.get_present_ranges(
-            task.read_start,
-            task.read_end,
-            crate::v2p::PAGE_FLAG_PRESENT,
-        )?;
-
-        for (start_addr, end_addr) in present_ranges {
-            if is_scan_cancelled() {
-                return Err("Scan cancelled".to_string());
-            }
-            if start_addr >= task.emit_end {
-                break;
-            }
-            let range_len = (end_addr - start_addr) as usize;
-            if range_len < min_step {
-                continue;
-            }
-
-            if let Ok(block_data) = kpm_buf.read(pid, start_addr, range_len) {
-                for (vt, target_bytes) in valid_targets {
-                    let step = vt.size();
-                    if range_len < step {
-                        continue;
-                    }
-
-                    if operator == ScanOperator::Unknown {
-                        let emit_span = (task.emit_end.saturating_sub(start_addr) as usize)
-                            .min(range_len.saturating_sub(step) + 1);
-                        let candidate_count = emit_span.div_ceil(step);
-                        let allowed = reserve_unknown_slots(
-                            unknown_count,
-                            candidate_count,
-                            MAX_UNKNOWN_SCAN_MATCHES,
-                        );
-                        if allowed < candidate_count
-                            && !unknown_cap_warned.swap(true, Ordering::AcqRel)
-                        {
-                            logger::warn(
-                                "Scanner",
-                                &format!(
-                                    "Unknown scan reached safety cap of {MAX_UNKNOWN_SCAN_MATCHES} matches; truncating remaining regions to protect daemon memory"
-                                ),
-                            );
-                        }
-                        if allowed == 0 {
-                            return Ok(matches);
-                        }
-
-                        matches.reserve(allowed);
-                        let mut off = 0usize;
-                        let mut emitted = 0usize;
-                        while emitted < allowed && off + step <= range_len {
-                            let match_addr = start_addr + off as u64;
-                            if match_addr >= task.emit_end {
-                                break;
-                            }
-                            let raw_val = bytes_to_raw_u64(&block_data[off..off + step], *vt);
-                            matches.push(CompactMatch {
-                                address: match_addr,
-                                raw_value: raw_val,
-                                region_idx: task.region_idx as u32,
-                                value_type: *vt,
-                            });
-                            off += step;
-                            emitted += 1;
-                        }
-                    } else {
-                        offsets_buf.clear();
-                        scan_buffer_to(block_data, target_bytes, *vt, operator, &mut offsets_buf);
-                        for &off in &offsets_buf {
-                            let match_addr = start_addr + off as u64;
-                            if match_addr >= task.emit_end {
-                                continue;
-                            }
-                            let raw_val = bytes_to_raw_u64(&block_data[off..off + step], *vt);
-                            matches.push(CompactMatch {
-                                address: match_addr,
-                                raw_value: raw_val,
-                                region_idx: task.region_idx as u32,
-                                value_type: *vt,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(matches)
-}
-
 /// First scan: read regions and find matching values across multiple types, returning compact matches.
 /// Distributes byte-balanced 4 MiB chunk tasks across available hardware CPU threads via work-stealing.
 pub fn scan_regions(
@@ -1013,12 +1066,7 @@ pub fn scan_regions(
             kernel_matches.extend(partial);
         }
 
-        kernel_matches.sort_by(|a, b| {
-            a.address
-                .cmp(&b.address)
-                .then_with(|| a.value_type.cmp(&b.value_type))
-        });
-        kernel_matches.dedup_by(|a, b| a.address == b.address && a.value_type == b.value_type);
+        sort_and_dedup_matches(&mut kernel_matches);
 
         return Ok(ScanSession {
             regions: regions.to_vec(),
@@ -1050,12 +1098,7 @@ pub fn scan_regions(
         }
 
         if kernel_success {
-            kernel_matches.sort_by(|a, b| {
-                a.address
-                    .cmp(&b.address)
-                    .then_with(|| a.value_type.cmp(&b.value_type))
-            });
-            kernel_matches.dedup_by(|a, b| a.address == b.address && a.value_type == b.value_type);
+            sort_and_dedup_matches(&mut kernel_matches);
 
             return Ok(ScanSession {
                 regions: regions.to_vec(),
@@ -1077,65 +1120,88 @@ pub fn scan_regions(
         .unwrap_or(8);
 
     let tasks = build_scan_tasks(regions, CHUNK_SIZE, max_step.saturating_sub(1));
-    let worker_count = optimal_worker_count(tasks.len());
-    let next_task = AtomicUsize::new(0);
     let unknown_count = AtomicUsize::new(0);
     let unknown_cap_warned = AtomicBool::new(false);
 
-    let mut matches = if tasks.is_empty() {
-        Vec::new()
-    } else if worker_count <= 1 {
-        scan_regions_worker(
-            pid,
-            &tasks,
-            &next_task,
-            &valid_targets,
-            min_step,
-            operator,
-            &unknown_count,
-            &unknown_cap_warned,
-        )?
-    } else {
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(worker_count);
-            for _ in 0..worker_count {
-                let tasks_ref = &tasks;
-                let next_task_ref = &next_task;
-                let valid_targets_ref = &valid_targets;
-                let unknown_count_ref = &unknown_count;
-                let unknown_warn_ref = &unknown_cap_warned;
-                let handle = s.spawn(move || {
-                    scan_regions_worker(
-                        pid,
-                        tasks_ref,
-                        next_task_ref,
-                        valid_targets_ref,
-                        min_step,
-                        operator,
-                        unknown_count_ref,
-                        unknown_warn_ref,
-                    )
-                });
-                handles.push(handle);
-            }
+    let mut matches = run_parallel_scan_workers(
+        pid,
+        &tasks,
+        min_step,
+        "Worker thread panicked during scan",
+        |task, start_addr, block_data, offsets_buf, matches| {
+            let range_len = block_data.len();
+            for (vt, target_bytes) in &valid_targets {
+                let step = vt.size();
+                if range_len < step {
+                    continue;
+                }
 
-            let mut all_matches = Vec::new();
-            for handle in handles {
-                let partial = handle
-                    .join()
-                    .map_err(|_| "Worker thread panicked during scan".to_string())??;
-                all_matches.extend(partial);
-            }
-            Ok::<Vec<CompactMatch>, String>(all_matches)
-        })?
-    };
+                if operator == ScanOperator::Unknown {
+                    if unknown_count.load(Ordering::Acquire) >= MAX_UNKNOWN_SCAN_MATCHES {
+                        return false;
+                    }
+                    let emit_span = (task.emit_end.saturating_sub(start_addr) as usize)
+                        .min(range_len.saturating_sub(step) + 1);
+                    let candidate_count = emit_span.div_ceil(step);
+                    let allowed = reserve_unknown_slots(
+                        &unknown_count,
+                        candidate_count,
+                        MAX_UNKNOWN_SCAN_MATCHES,
+                    );
+                    if allowed < candidate_count && !unknown_cap_warned.swap(true, Ordering::AcqRel)
+                    {
+                        logger::warn(
+                            "Scanner",
+                            &format!(
+                                "Unknown scan reached safety cap of {MAX_UNKNOWN_SCAN_MATCHES} matches; truncating remaining regions to protect daemon memory"
+                            ),
+                        );
+                    }
+                    if allowed == 0 {
+                        return false;
+                    }
 
-    matches.sort_by(|a, b| {
-        a.address
-            .cmp(&b.address)
-            .then_with(|| a.value_type.cmp(&b.value_type))
-    });
-    matches.dedup_by(|a, b| a.address == b.address && a.value_type == b.value_type);
+                    matches.reserve(allowed);
+                    let mut off = 0usize;
+                    let mut emitted = 0usize;
+                    while emitted < allowed && off + step <= range_len {
+                        let match_addr = start_addr + off as u64;
+                        if match_addr >= task.emit_end {
+                            break;
+                        }
+                        let raw_val = bytes_to_raw_u64(&block_data[off..off + step], *vt);
+                        matches.push(CompactMatch {
+                            address: match_addr,
+                            raw_value: raw_val,
+                            region_idx: task.region_idx as u32,
+                            value_type: *vt,
+                        });
+                        off += step;
+                        emitted += 1;
+                    }
+                } else {
+                    offsets_buf.clear();
+                    scan_buffer_to(block_data, target_bytes, *vt, operator, offsets_buf);
+                    for &off in offsets_buf.iter() {
+                        let match_addr = start_addr + off as u64;
+                        if match_addr >= task.emit_end {
+                            continue;
+                        }
+                        let raw_val = bytes_to_raw_u64(&block_data[off..off + step], *vt);
+                        matches.push(CompactMatch {
+                            address: match_addr,
+                            raw_value: raw_val,
+                            region_idx: task.region_idx as u32,
+                            value_type: *vt,
+                        });
+                    }
+                }
+            }
+            true
+        },
+    )?;
+
+    sort_and_dedup_matches(&mut matches);
 
     Ok(ScanSession {
         regions: regions.to_vec(),
@@ -1159,105 +1225,56 @@ pub fn scan_buffer_to(
 
     #[cfg(target_arch = "aarch64")]
     {
-        match vtype {
-            ValueType::Byte => {
-                let v = target[0] as i8;
-                let neon_op = match op {
-                    ScanOperator::Equal => Some(NeonOp::Eq),
-                    ScanOperator::NotEqual => Some(NeonOp::Ne),
-                    ScanOperator::Greater => Some(NeonOp::Gt),
-                    ScanOperator::Less => Some(NeonOp::Lt),
-                    ScanOperator::GreaterEqual => Some(NeonOp::Ge),
-                    ScanOperator::LessEqual => Some(NeonOp::Le),
-                    _ => None,
-                };
-                if let Some(nop) = neon_op {
-                    scan_buffer_i8_neon(data, v, nop, results);
-                    return;
+        let neon_op = match op {
+            ScanOperator::Equal => Some(NeonOp::Eq),
+            ScanOperator::NotEqual => Some(NeonOp::Ne),
+            ScanOperator::Greater => Some(NeonOp::Gt),
+            ScanOperator::Less => Some(NeonOp::Lt),
+            ScanOperator::GreaterEqual => Some(NeonOp::Ge),
+            ScanOperator::LessEqual => Some(NeonOp::Le),
+            _ => None,
+        };
+        if let Some(nop) = neon_op {
+            match vtype {
+                ValueType::Byte => {
+                    if let Some(&b) = target.first() {
+                        scan_buffer_i8_neon(data, b as i8, nop, results);
+                        return;
+                    }
                 }
-            }
-            ValueType::Short => {
-                let v = i16::from_le_bytes(target[..2].try_into().unwrap());
-                let neon_op = match op {
-                    ScanOperator::Equal => Some(NeonOp::Eq),
-                    ScanOperator::NotEqual => Some(NeonOp::Ne),
-                    ScanOperator::Greater => Some(NeonOp::Gt),
-                    ScanOperator::Less => Some(NeonOp::Lt),
-                    ScanOperator::GreaterEqual => Some(NeonOp::Ge),
-                    ScanOperator::LessEqual => Some(NeonOp::Le),
-                    _ => None,
-                };
-                if let Some(nop) = neon_op {
-                    scan_buffer_i16_neon(data, v, nop, results);
-                    return;
+                ValueType::Short => {
+                    if let Some(v) = read_le_i16(target) {
+                        scan_buffer_i16_neon(data, v, nop, results);
+                        return;
+                    }
                 }
-            }
-            ValueType::Int => {
-                let v = i32::from_le_bytes(target[..4].try_into().unwrap());
-                let neon_op = match op {
-                    ScanOperator::Equal => Some(NeonOp::Eq),
-                    ScanOperator::NotEqual => Some(NeonOp::Ne),
-                    ScanOperator::Greater => Some(NeonOp::Gt),
-                    ScanOperator::Less => Some(NeonOp::Lt),
-                    ScanOperator::GreaterEqual => Some(NeonOp::Ge),
-                    ScanOperator::LessEqual => Some(NeonOp::Le),
-                    _ => None,
-                };
-                if let Some(nop) = neon_op {
-                    scan_buffer_i32_neon(data, v, nop, results);
-                    return;
+                ValueType::Int => {
+                    if let Some(v) = read_le_i32(target) {
+                        scan_buffer_i32_neon(data, v, nop, results);
+                        return;
+                    }
                 }
-            }
-            ValueType::Long => {
-                let v = i64::from_le_bytes(target[..8].try_into().unwrap());
-                let neon_op = match op {
-                    ScanOperator::Equal => Some(NeonOp::Eq),
-                    ScanOperator::NotEqual => Some(NeonOp::Ne),
-                    ScanOperator::Greater => Some(NeonOp::Gt),
-                    ScanOperator::Less => Some(NeonOp::Lt),
-                    ScanOperator::GreaterEqual => Some(NeonOp::Ge),
-                    ScanOperator::LessEqual => Some(NeonOp::Le),
-                    _ => None,
-                };
-                if let Some(nop) = neon_op {
-                    scan_buffer_i64_neon(data, v, nop, results);
-                    return;
+                ValueType::Long => {
+                    if let Some(v) = read_le_i64(target) {
+                        scan_buffer_i64_neon(data, v, nop, results);
+                        return;
+                    }
                 }
-            }
-            ValueType::Float => {
-                let v = f32::from_le_bytes(target[..4].try_into().unwrap());
-                let neon_op = match op {
-                    ScanOperator::Equal => Some(NeonOp::Eq),
-                    ScanOperator::NotEqual => Some(NeonOp::Ne),
-                    ScanOperator::Greater => Some(NeonOp::Gt),
-                    ScanOperator::Less => Some(NeonOp::Lt),
-                    ScanOperator::GreaterEqual => Some(NeonOp::Ge),
-                    ScanOperator::LessEqual => Some(NeonOp::Le),
-                    _ => None,
-                };
-                if let Some(nop) = neon_op {
-                    scan_buffer_f32_neon(data, v, nop, results);
-                    return;
+                ValueType::Float => {
+                    if let Some(v) = read_le_f32(target) {
+                        scan_buffer_f32_neon(data, v, nop, results);
+                        return;
+                    }
                 }
-            }
-            ValueType::Double => {
-                let v = f64::from_le_bytes(target[..8].try_into().unwrap());
-                let neon_op = match op {
-                    ScanOperator::Equal => Some(NeonOp::Eq),
-                    ScanOperator::NotEqual => Some(NeonOp::Ne),
-                    ScanOperator::Greater => Some(NeonOp::Gt),
-                    ScanOperator::Less => Some(NeonOp::Lt),
-                    ScanOperator::GreaterEqual => Some(NeonOp::Ge),
-                    ScanOperator::LessEqual => Some(NeonOp::Le),
-                    _ => None,
-                };
-                if let Some(nop) = neon_op {
-                    scan_buffer_f64_neon(data, v, nop, results);
-                    return;
+                ValueType::Double => {
+                    if let Some(v) = read_le_f64(target) {
+                        scan_buffer_f64_neon(data, v, nop, results);
+                        return;
+                    }
                 }
-            }
-            ValueType::Float16 => {
-                // Float16 handled via scalar loop
+                ValueType::Float16 => {
+                    // Float16 handled via scalar loop
+                }
             }
         }
     }
@@ -1375,7 +1392,9 @@ fn scan_buffer_i16_neon(data: &[u8], target_val: i16, op: NeonOp, results: &mut 
         }
 
         while offset + STEP <= len {
-            let val = i16::from_le_bytes(data[offset..offset + STEP].try_into().unwrap());
+            let Some(val) = read_le_i16(&data[offset..]) else {
+                break;
+            };
             let hit = match op {
                 NeonOp::Eq => val == target_val,
                 NeonOp::Ne => val != target_val,
@@ -1428,7 +1447,9 @@ fn scan_buffer_i32_neon(data: &[u8], target_val: i32, op: NeonOp, results: &mut 
         }
 
         while offset + STEP <= len {
-            let val = i32::from_le_bytes(data[offset..offset + STEP].try_into().unwrap());
+            let Some(val) = read_le_i32(&data[offset..]) else {
+                break;
+            };
             let hit = match op {
                 NeonOp::Eq => val == target_val,
                 NeonOp::Ne => val != target_val,
@@ -1482,7 +1503,9 @@ fn scan_buffer_i64_neon(data: &[u8], target_val: i64, op: NeonOp, results: &mut 
         }
 
         while offset + STEP <= len {
-            let val = i64::from_le_bytes(data[offset..offset + STEP].try_into().unwrap());
+            let Some(val) = read_le_i64(&data[offset..]) else {
+                break;
+            };
             let hit = match op {
                 NeonOp::Eq => val == target_val,
                 NeonOp::Ne => val != target_val,
@@ -1505,23 +1528,40 @@ fn scan_buffer_f32_neon(data: &[u8], target_val: f32, op: NeonOp, results: &mut 
     const STEP: usize = 4;
     let len = data.len();
     let mut offset = 0;
+    let target_bits = target_val.to_bits();
+    let is_target_inf = target_val.is_infinite();
+    let is_target_nan = target_val.is_nan();
 
     // SAFETY: AArch64 NEON is mandatory on ARMv8-A; every vector load checks `offset + 16 <= len`
-    // against `data`, and `vld1q_f32`/`vst1q_u32` support unaligned pointers.
+    // against `data`, and `vld1q_f32`/`vld1q_u32`/`vst1q_u32` support unaligned pointers.
     unsafe {
         let target_vec = vdupq_n_f32(target_val);
+        let target_bits_vec = vdupq_n_u32(target_bits);
         let eps_vec = vdupq_n_f32(1e-5);
         while offset + 16 <= len {
             let ptr = data.as_ptr().add(offset) as *const f32;
             let chunk = vld1q_f32(ptr);
             let mask = match op {
                 NeonOp::Eq => {
-                    let diff = vabdq_f32(chunk, target_vec);
-                    vcltq_f32(diff, eps_vec)
+                    if is_target_nan {
+                        vdupq_n_u32(0)
+                    } else if is_target_inf {
+                        vceqq_u32(vreinterpretq_u32_f32(chunk), target_bits_vec)
+                    } else {
+                        let diff = vabdq_f32(chunk, target_vec);
+                        vcltq_f32(diff, eps_vec)
+                    }
                 }
                 NeonOp::Ne => {
-                    let diff = vabdq_f32(chunk, target_vec);
-                    vcgeq_f32(diff, eps_vec)
+                    if is_target_nan {
+                        vdupq_n_u32(u32::MAX)
+                    } else if is_target_inf {
+                        vmvnq_u32(vceqq_u32(vreinterpretq_u32_f32(chunk), target_bits_vec))
+                    } else {
+                        // Negate the Eq mask so NaN != target evaluates to true (matching compare_values).
+                        let diff = vabdq_f32(chunk, target_vec);
+                        vmvnq_u32(vcltq_f32(diff, eps_vec))
+                    }
                 }
                 NeonOp::Gt => vcgtq_f32(chunk, target_vec),
                 NeonOp::Lt => vcltq_f32(chunk, target_vec),
@@ -1540,22 +1580,26 @@ fn scan_buffer_f32_neon(data: &[u8], target_val: f32, op: NeonOp, results: &mut 
             }
             offset += 16;
         }
+    }
 
-        while offset + STEP <= len {
-            let val = f32::from_le_bytes(data[offset..offset + STEP].try_into().unwrap());
-            let hit = match op {
-                NeonOp::Eq => (val - target_val).abs() < 1e-5,
-                NeonOp::Ne => (val - target_val).abs() >= 1e-5,
-                NeonOp::Gt => val > target_val,
-                NeonOp::Lt => val < target_val,
-                NeonOp::Ge => val >= target_val,
-                NeonOp::Le => val <= target_val,
-            };
-            if hit {
-                results.push(offset);
-            }
-            offset += STEP;
+    while offset + STEP <= len {
+        let Some(val) = read_le_f32(&data[offset..]) else {
+            break;
+        };
+        let is_eq = val.to_bits() == target_bits
+            || (!val.is_nan() && !is_target_nan && (val - target_val).abs() < 1e-5);
+        let hit = match op {
+            NeonOp::Eq => is_eq,
+            NeonOp::Ne => !is_eq,
+            NeonOp::Gt => val > target_val,
+            NeonOp::Lt => val < target_val,
+            NeonOp::Ge => val >= target_val,
+            NeonOp::Le => val <= target_val,
+        };
+        if hit {
+            results.push(offset);
         }
+        offset += STEP;
     }
 }
 
@@ -1565,23 +1609,43 @@ fn scan_buffer_f64_neon(data: &[u8], target_val: f64, op: NeonOp, results: &mut 
     const STEP: usize = 8;
     let len = data.len();
     let mut offset = 0;
+    let target_bits = target_val.to_bits();
+    let is_target_inf = target_val.is_infinite();
+    let is_target_nan = target_val.is_nan();
 
     // SAFETY: AArch64 NEON is mandatory on ARMv8-A; every vector load checks `offset + 16 <= len`
-    // against `data`, and `vld1q_f64`/`vst1q_u64` support unaligned pointers.
+    // against `data`, and `vld1q_f64`/`vld1q_u64`/`vst1q_u64` support unaligned pointers.
     unsafe {
         let target_vec = vdupq_n_f64(target_val);
+        let target_bits_vec = vdupq_n_u64(target_bits);
         let eps_vec = vdupq_n_f64(1e-9);
         while offset + 16 <= len {
             let ptr = data.as_ptr().add(offset) as *const f64;
             let chunk = vld1q_f64(ptr);
             let mask = match op {
                 NeonOp::Eq => {
-                    let diff = vabdq_f64(chunk, target_vec);
-                    vcltq_f64(diff, eps_vec)
+                    if is_target_nan {
+                        vdupq_n_u64(0)
+                    } else if is_target_inf {
+                        vceqq_u64(vreinterpretq_u64_f64(chunk), target_bits_vec)
+                    } else {
+                        let diff = vabdq_f64(chunk, target_vec);
+                        vcltq_f64(diff, eps_vec)
+                    }
                 }
                 NeonOp::Ne => {
-                    let diff = vabdq_f64(chunk, target_vec);
-                    vcgeq_f64(diff, eps_vec)
+                    if is_target_nan {
+                        vdupq_n_u64(u64::MAX)
+                    } else if is_target_inf {
+                        veorq_u64(
+                            vceqq_u64(vreinterpretq_u64_f64(chunk), target_bits_vec),
+                            vdupq_n_u64(u64::MAX),
+                        )
+                    } else {
+                        // Negate the Eq mask so NaN != target evaluates to true (matching compare_values).
+                        let diff = vabdq_f64(chunk, target_vec);
+                        veorq_u64(vcltq_f64(diff, eps_vec), vdupq_n_u64(u64::MAX))
+                    }
                 }
                 NeonOp::Gt => vcgtq_f64(chunk, target_vec),
                 NeonOp::Lt => vcltq_f64(chunk, target_vec),
@@ -1601,22 +1665,26 @@ fn scan_buffer_f64_neon(data: &[u8], target_val: f64, op: NeonOp, results: &mut 
             }
             offset += 16;
         }
+    }
 
-        while offset + STEP <= len {
-            let val = f64::from_le_bytes(data[offset..offset + STEP].try_into().unwrap());
-            let hit = match op {
-                NeonOp::Eq => (val - target_val).abs() < 1e-9,
-                NeonOp::Ne => (val - target_val).abs() >= 1e-9,
-                NeonOp::Gt => val > target_val,
-                NeonOp::Lt => val < target_val,
-                NeonOp::Ge => val >= target_val,
-                NeonOp::Le => val <= target_val,
-            };
-            if hit {
-                results.push(offset);
-            }
-            offset += STEP;
+    while offset + STEP <= len {
+        let Some(val) = read_le_f64(&data[offset..]) else {
+            break;
+        };
+        let is_eq = val.to_bits() == target_bits
+            || (!val.is_nan() && !is_target_nan && (val - target_val).abs() < 1e-9);
+        let hit = match op {
+            NeonOp::Eq => is_eq,
+            NeonOp::Ne => !is_eq,
+            NeonOp::Gt => val > target_val,
+            NeonOp::Lt => val < target_val,
+            NeonOp::Ge => val >= target_val,
+            NeonOp::Le => val <= target_val,
+        };
+        if hit {
+            results.push(offset);
         }
+        offset += STEP;
     }
 }
 
@@ -1696,7 +1764,9 @@ fn scan_range_buffer_i16_neon(data: &[u8], min_val: i16, max_val: i16, results: 
         }
 
         while offset + STEP <= len {
-            let val = i16::from_le_bytes(data[offset..offset + STEP].try_into().unwrap());
+            let Some(val) = read_le_i16(&data[offset..]) else {
+                break;
+            };
             if val >= min_val && val <= max_val {
                 results.push(offset);
             }
@@ -1737,7 +1807,9 @@ fn scan_range_buffer_i32_neon(data: &[u8], min_val: i32, max_val: i32, results: 
         }
 
         while offset + STEP <= len {
-            let val = i32::from_le_bytes(data[offset..offset + STEP].try_into().unwrap());
+            let Some(val) = read_le_i32(&data[offset..]) else {
+                break;
+            };
             if val >= min_val && val <= max_val {
                 results.push(offset);
             }
@@ -1779,7 +1851,9 @@ fn scan_range_buffer_i64_neon(data: &[u8], min_val: i64, max_val: i64, results: 
         }
 
         while offset + STEP <= len {
-            let val = i64::from_le_bytes(data[offset..offset + STEP].try_into().unwrap());
+            let Some(val) = read_le_i64(&data[offset..]) else {
+                break;
+            };
             if val >= min_val && val <= max_val {
                 results.push(offset);
             }
@@ -1820,7 +1894,9 @@ fn scan_range_buffer_f32_neon(data: &[u8], min_val: f32, max_val: f32, results: 
         }
 
         while offset + STEP <= len {
-            let val = f32::from_le_bytes(data[offset..offset + STEP].try_into().unwrap());
+            let Some(val) = read_le_f32(&data[offset..]) else {
+                break;
+            };
             if val >= min_val && val <= max_val {
                 results.push(offset);
             }
@@ -1862,7 +1938,9 @@ fn scan_range_buffer_f64_neon(data: &[u8], min_val: f64, max_val: f64, results: 
         }
 
         while offset + STEP <= len {
-            let val = f64::from_le_bytes(data[offset..offset + STEP].try_into().unwrap());
+            let Some(val) = read_le_f64(&data[offset..]) else {
+                break;
+            };
             if val >= min_val && val <= max_val {
                 results.push(offset);
             }
@@ -1926,8 +2004,12 @@ pub fn scan_buffer_obscured32(data: &[u8], target_bits: u32, results: &mut Vec<u
     }
 
     while offset + 8 <= len {
-        let k = u32::from_le_bytes(data[offset..offset + 4].try_into().unwrap());
-        let v = u32::from_le_bytes(data[offset + 4..offset + 8].try_into().unwrap());
+        let (Some(k), Some(v)) = (
+            read_le_u32(&data[offset..]),
+            read_le_u32(&data[offset + 4..]),
+        ) else {
+            break;
+        };
         if (k ^ v) == target_bits {
             results.push(offset);
         }
@@ -1986,94 +2068,17 @@ pub fn scan_buffer_obscured64(data: &[u8], target_bits: u64, results: &mut Vec<u
     }
 
     while offset + 16 <= len {
-        let k = u64::from_le_bytes(data[offset..offset + 8].try_into().unwrap());
-        let v = u64::from_le_bytes(data[offset + 8..offset + 16].try_into().unwrap());
+        let (Some(k), Some(v)) = (
+            read_le_u64(&data[offset..]),
+            read_le_u64(&data[offset + 8..]),
+        ) else {
+            break;
+        };
         if (k ^ v) == target_bits {
             results.push(offset);
         }
         offset += STEP;
     }
-}
-
-fn scan_obscured_worker(
-    pid: u32,
-    tasks: &[ScanTask],
-    next_task: &AtomicUsize,
-    target_bits32: Option<u32>,
-    target_bits64: Option<u64>,
-    target_vtype: ValueType,
-    step: usize,
-) -> Result<Vec<CompactMatch>, String> {
-    let mut matches = Vec::new();
-    let mut offsets_buf = Vec::new();
-    let mut kpm_buf = kpm::KpmReadBuffer::with_capacity(CHUNK_SIZE);
-    let mut v2p = crate::v2p::V2pReader::new(pid)
-        .map_err(|e| format!("Failed to initialize V2P reader for PID {pid}: {e}"))?;
-
-    loop {
-        if is_scan_cancelled() {
-            return Err("Scan cancelled".to_string());
-        }
-
-        let task_idx = next_task.fetch_add(1, Ordering::Relaxed);
-        let Some(&task) = tasks.get(task_idx) else {
-            break;
-        };
-
-        let read_len = (task.read_end - task.read_start) as usize;
-        if read_len < step {
-            continue;
-        }
-
-        let present_ranges = v2p.get_present_ranges(
-            task.read_start,
-            task.read_end,
-            crate::v2p::PAGE_FLAG_PRESENT,
-        )?;
-
-        for (start_addr, end_addr) in present_ranges {
-            if is_scan_cancelled() {
-                return Err("Scan cancelled".to_string());
-            }
-            if start_addr >= task.emit_end {
-                break;
-            }
-            let range_len = (end_addr - start_addr) as usize;
-            if range_len < step {
-                continue;
-            }
-
-            if let Ok(block_data) = kpm_buf.read(pid, start_addr, range_len) {
-                offsets_buf.clear();
-                if let Some(t32) = target_bits32 {
-                    scan_buffer_obscured32(block_data, t32, &mut offsets_buf);
-                } else if let Some(t64) = target_bits64 {
-                    scan_buffer_obscured64(block_data, t64, &mut offsets_buf);
-                }
-
-                for &off in &offsets_buf {
-                    let match_addr = start_addr + off as u64;
-                    if match_addr >= task.emit_end {
-                        continue;
-                    }
-                    let raw_val = if let Some(t32) = target_bits32 {
-                        t32 as u64
-                    } else {
-                        target_bits64.unwrap_or(0)
-                    };
-
-                    matches.push(CompactMatch {
-                        address: match_addr,
-                        raw_value: raw_val,
-                        region_idx: task.region_idx as u32,
-                        value_type: target_vtype,
-                    });
-                }
-            }
-        }
-    }
-
-    Ok(matches)
 }
 
 pub fn scan_obscured(
@@ -2115,58 +2120,40 @@ pub fn scan_obscured(
     };
 
     let tasks = build_scan_tasks(regions, CHUNK_SIZE, step.saturating_sub(1));
-    let worker_count = optimal_worker_count(tasks.len());
-    let next_task = AtomicUsize::new(0);
+    let mut matches = run_parallel_scan_workers(
+        pid,
+        &tasks,
+        step,
+        "Worker thread panicked during obscured scan",
+        |task, start_addr, block_data, offsets_buf, matches| {
+            offsets_buf.clear();
+            if let Some(t32) = target_bits32 {
+                scan_buffer_obscured32(block_data, t32, offsets_buf);
+            } else if let Some(t64) = target_bits64 {
+                scan_buffer_obscured64(block_data, t64, offsets_buf);
+            }
 
-    let mut matches = if tasks.is_empty() {
-        Vec::new()
-    } else if worker_count <= 1 {
-        scan_obscured_worker(
-            pid,
-            &tasks,
-            &next_task,
-            target_bits32,
-            target_bits64,
-            target_vtype,
-            step,
-        )?
-    } else {
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(worker_count);
-            for _ in 0..worker_count {
-                let tasks_ref = &tasks;
-                let next_task_ref = &next_task;
-                let handle = s.spawn(move || {
-                    scan_obscured_worker(
-                        pid,
-                        tasks_ref,
-                        next_task_ref,
-                        target_bits32,
-                        target_bits64,
-                        target_vtype,
-                        step,
-                    )
+            let raw_val = target_bits32
+                .map(|v| v as u64)
+                .or(target_bits64)
+                .unwrap_or(0);
+            for &off in offsets_buf.iter() {
+                let match_addr = start_addr + off as u64;
+                if match_addr >= task.emit_end {
+                    continue;
+                }
+                matches.push(CompactMatch {
+                    address: match_addr,
+                    raw_value: raw_val,
+                    region_idx: task.region_idx as u32,
+                    value_type: target_vtype,
                 });
-                handles.push(handle);
             }
+            true
+        },
+    )?;
 
-            let mut all_matches = Vec::new();
-            for handle in handles {
-                let partial = handle
-                    .join()
-                    .map_err(|_| "Worker thread panicked during obscured scan".to_string())??;
-                all_matches.extend(partial);
-            }
-            Ok::<Vec<CompactMatch>, String>(all_matches)
-        })?
-    };
-
-    matches.sort_by(|a, b| {
-        a.address
-            .cmp(&b.address)
-            .then_with(|| a.value_type.cmp(&b.value_type))
-    });
-    matches.dedup_by(|a, b| a.address == b.address && a.value_type == b.value_type);
+    sort_and_dedup_matches(&mut matches);
 
     Ok(ScanSession {
         regions: regions.to_vec(),
@@ -2186,20 +2173,26 @@ pub fn scan_buffer_big_double_to(data: &[u8], target: &BigDouble, results: &mut 
 
     while offset + 12 <= len {
         // Layout A (16 bytes): f64 mantissa + i64 exponent
-        if offset + 16 <= len {
-            let m = f64::from_le_bytes(data[offset..offset + 8].try_into().unwrap());
-            let exp64 = i64::from_le_bytes(data[offset + 8..offset + 16].try_into().unwrap());
-            if exp64 == target.exponent && (m - target.mantissa).abs() < 1e-5 {
-                results.push(offset);
-                offset += 16;
-                continue;
-            }
+        if offset + 16 <= len
+            && let (Some(m), Some(exp64)) = (
+                read_le_f64(&data[offset..]),
+                read_le_i64(&data[offset + 8..]),
+            )
+            && exp64 == target.exponent
+            && (m - target.mantissa).abs() < 1e-5
+        {
+            results.push(offset);
+            offset += 16;
+            continue;
         }
 
         // Layout B (12 bytes): f64 mantissa + i32 exponent
-        let m = f64::from_le_bytes(data[offset..offset + 8].try_into().unwrap());
-        let exp32 = i32::from_le_bytes(data[offset + 8..offset + 12].try_into().unwrap());
-        if exp32 as i64 == target.exponent && (m - target.mantissa).abs() < 1e-5 {
+        if let (Some(m), Some(exp32)) = (
+            read_le_f64(&data[offset..]),
+            read_le_i32(&data[offset + 8..]),
+        ) && exp32 as i64 == target.exponent
+            && (m - target.mantissa).abs() < 1e-5
+        {
             results.push(offset);
             offset += 12;
             continue;
@@ -2207,77 +2200,6 @@ pub fn scan_buffer_big_double_to(data: &[u8], target: &BigDouble, results: &mut 
 
         offset += STEP;
     }
-}
-
-fn scan_big_double_worker(
-    pid: u32,
-    tasks: &[ScanTask],
-    next_task: &AtomicUsize,
-    target: &BigDouble,
-    step: usize,
-) -> Result<Vec<CompactMatch>, String> {
-    let mut matches = Vec::new();
-    let mut offsets_buf = Vec::new();
-    let mut kpm_buf = kpm::KpmReadBuffer::with_capacity(CHUNK_SIZE);
-    let mut v2p = crate::v2p::V2pReader::new(pid)
-        .map_err(|e| format!("Failed to initialize V2P reader for PID {pid}: {e}"))?;
-
-    loop {
-        if is_scan_cancelled() {
-            return Err("Scan cancelled".to_string());
-        }
-
-        let task_idx = next_task.fetch_add(1, Ordering::Relaxed);
-        let Some(&task) = tasks.get(task_idx) else {
-            break;
-        };
-
-        let read_len = (task.read_end - task.read_start) as usize;
-        if read_len < step {
-            continue;
-        }
-
-        let present_ranges = v2p.get_present_ranges(
-            task.read_start,
-            task.read_end,
-            crate::v2p::PAGE_FLAG_PRESENT,
-        )?;
-
-        for (start_addr, end_addr) in present_ranges {
-            if is_scan_cancelled() {
-                return Err("Scan cancelled".to_string());
-            }
-            if start_addr >= task.emit_end {
-                break;
-            }
-            let range_len = (end_addr - start_addr) as usize;
-            if range_len < step {
-                continue;
-            }
-
-            if let Ok(block_data) = kpm_buf.read(pid, start_addr, range_len) {
-                offsets_buf.clear();
-                scan_buffer_big_double_to(block_data, target, &mut offsets_buf);
-
-                for &off in &offsets_buf {
-                    let match_addr = start_addr + off as u64;
-                    if match_addr >= task.emit_end {
-                        continue;
-                    }
-                    let raw_val = target.mantissa.to_bits();
-
-                    matches.push(CompactMatch {
-                        address: match_addr,
-                        raw_value: raw_val,
-                        region_idx: task.region_idx as u32,
-                        value_type: ValueType::Double,
-                    });
-                }
-            }
-        }
-    }
-
-    Ok(matches)
 }
 
 pub fn scan_big_double(
@@ -2292,49 +2214,32 @@ pub fn scan_big_double(
     let max_struct_size = 16;
 
     let tasks = build_scan_tasks(regions, CHUNK_SIZE, max_struct_size - 1);
-    let worker_count = optimal_worker_count(tasks.len());
-    let next_task = AtomicUsize::new(0);
-
-    let mut matches = if tasks.is_empty() {
-        Vec::new()
-    } else if worker_count <= 1 {
-        scan_big_double_worker(pid, &tasks, &next_task, &target, min_struct_size)?
-    } else {
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(worker_count);
-            for _ in 0..worker_count {
-                let tasks_ref = &tasks;
-                let next_task_ref = &next_task;
-                let target_ref = &target;
-                let handle = s.spawn(move || {
-                    scan_big_double_worker(
-                        pid,
-                        tasks_ref,
-                        next_task_ref,
-                        target_ref,
-                        min_struct_size,
-                    )
+    let mut matches = run_parallel_scan_workers(
+        pid,
+        &tasks,
+        min_struct_size,
+        "Worker thread panicked during big double scan",
+        |task, start_addr, block_data, offsets_buf, matches| {
+            offsets_buf.clear();
+            scan_buffer_big_double_to(block_data, &target, offsets_buf);
+            let raw_val = target.mantissa.to_bits();
+            for &off in offsets_buf.iter() {
+                let match_addr = start_addr + off as u64;
+                if match_addr >= task.emit_end {
+                    continue;
+                }
+                matches.push(CompactMatch {
+                    address: match_addr,
+                    raw_value: raw_val,
+                    region_idx: task.region_idx as u32,
+                    value_type: ValueType::Double,
                 });
-                handles.push(handle);
             }
+            true
+        },
+    )?;
 
-            let mut all_matches = Vec::new();
-            for handle in handles {
-                let partial = handle
-                    .join()
-                    .map_err(|_| "Worker thread panicked during big double scan".to_string())??;
-                all_matches.extend(partial);
-            }
-            Ok::<Vec<CompactMatch>, String>(all_matches)
-        })?
-    };
-
-    matches.sort_by(|a, b| {
-        a.address
-            .cmp(&b.address)
-            .then_with(|| a.value_type.cmp(&b.value_type))
-    });
-    matches.dedup_by(|a, b| a.address == b.address && a.value_type == b.value_type);
+    sort_and_dedup_matches(&mut matches);
 
     Ok(ScanSession {
         regions: regions.to_vec(),
@@ -2346,83 +2251,6 @@ pub fn scan_big_double(
 // ============================================================
 // Range Scan
 // ============================================================
-
-fn scan_range_worker(
-    pid: u32,
-    tasks: &[ScanTask],
-    next_task: &AtomicUsize,
-    valid_targets: &[(ValueType, Vec<u8>, Vec<u8>)],
-    min_step: usize,
-) -> Result<Vec<CompactMatch>, String> {
-    let mut matches = Vec::new();
-    let mut offsets_buf: Vec<usize> = Vec::new();
-    let mut kpm_buf = kpm::KpmReadBuffer::with_capacity(CHUNK_SIZE);
-    let mut v2p = crate::v2p::V2pReader::new(pid)
-        .map_err(|e| format!("Failed to initialize V2P reader for PID {pid}: {e}"))?;
-
-    loop {
-        if is_scan_cancelled() {
-            return Err("Scan cancelled".to_string());
-        }
-
-        let task_idx = next_task.fetch_add(1, Ordering::Relaxed);
-        let Some(&task) = tasks.get(task_idx) else {
-            break;
-        };
-
-        let read_len = (task.read_end - task.read_start) as usize;
-        if read_len < min_step {
-            continue;
-        }
-
-        let present_ranges = v2p.get_present_ranges(
-            task.read_start,
-            task.read_end,
-            crate::v2p::PAGE_FLAG_PRESENT,
-        )?;
-
-        for (start_addr, end_addr) in present_ranges {
-            if is_scan_cancelled() {
-                return Err("Scan cancelled".to_string());
-            }
-            if start_addr >= task.emit_end {
-                break;
-            }
-            let range_len = (end_addr - start_addr) as usize;
-            if range_len < min_step {
-                continue;
-            }
-
-            if let Ok(block_data) = kpm_buf.read(pid, start_addr, range_len) {
-                for (vt, min_bytes, max_bytes) in valid_targets {
-                    let step = vt.size();
-                    if range_len < step {
-                        continue;
-                    }
-
-                    offsets_buf.clear();
-                    scan_range_buffer_to(block_data, min_bytes, max_bytes, *vt, &mut offsets_buf);
-
-                    for &off in &offsets_buf {
-                        let match_addr = start_addr + off as u64;
-                        if match_addr >= task.emit_end {
-                            continue;
-                        }
-                        let raw_val = bytes_to_raw_u64(&block_data[off..off + step], *vt);
-                        matches.push(CompactMatch {
-                            address: match_addr,
-                            raw_value: raw_val,
-                            region_idx: task.region_idx as u32,
-                            value_type: *vt,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(matches)
-}
 
 fn try_kernel_scan_range(
     pid: u32,
@@ -2498,12 +2326,7 @@ pub fn scan_range(
             kernel_matches.extend(partial);
         }
 
-        kernel_matches.sort_by(|a, b| {
-            a.address
-                .cmp(&b.address)
-                .then_with(|| a.value_type.cmp(&b.value_type))
-        });
-        kernel_matches.dedup_by(|a, b| a.address == b.address && a.value_type == b.value_type);
+        sort_and_dedup_matches(&mut kernel_matches);
 
         return Ok(ScanSession {
             regions: regions.to_vec(),
@@ -2535,12 +2358,7 @@ pub fn scan_range(
         }
 
         if kernel_success {
-            kernel_matches.sort_by(|a, b| {
-                a.address
-                    .cmp(&b.address)
-                    .then_with(|| a.value_type.cmp(&b.value_type))
-            });
-            kernel_matches.dedup_by(|a, b| a.address == b.address && a.value_type == b.value_type);
+            sort_and_dedup_matches(&mut kernel_matches);
 
             return Ok(ScanSession {
                 regions: regions.to_vec(),
@@ -2562,43 +2380,39 @@ pub fn scan_range(
         .unwrap_or(8);
 
     let tasks = build_scan_tasks(regions, CHUNK_SIZE, max_step.saturating_sub(1));
-    let worker_count = optimal_worker_count(tasks.len());
-    let next_task = AtomicUsize::new(0);
-
-    let mut matches = if tasks.is_empty() {
-        Vec::new()
-    } else if worker_count <= 1 {
-        scan_range_worker(pid, &tasks, &next_task, &valid_targets, min_step)?
-    } else {
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(worker_count);
-            for _ in 0..worker_count {
-                let tasks_ref = &tasks;
-                let next_task_ref = &next_task;
-                let valid_targets_ref = &valid_targets;
-                let handle = s.spawn(move || {
-                    scan_range_worker(pid, tasks_ref, next_task_ref, valid_targets_ref, min_step)
-                });
-                handles.push(handle);
+    let mut matches = run_parallel_scan_workers(
+        pid,
+        &tasks,
+        min_step,
+        "Worker thread panicked during range scan",
+        |task, start_addr, block_data, offsets_buf, matches| {
+            let range_len = block_data.len();
+            for (vt, min_bytes, max_bytes) in &valid_targets {
+                let step = vt.size();
+                if range_len < step {
+                    continue;
+                }
+                offsets_buf.clear();
+                scan_range_buffer_to(block_data, min_bytes, max_bytes, *vt, offsets_buf);
+                for &off in offsets_buf.iter() {
+                    let match_addr = start_addr + off as u64;
+                    if match_addr >= task.emit_end {
+                        continue;
+                    }
+                    let raw_val = bytes_to_raw_u64(&block_data[off..off + step], *vt);
+                    matches.push(CompactMatch {
+                        address: match_addr,
+                        raw_value: raw_val,
+                        region_idx: task.region_idx as u32,
+                        value_type: *vt,
+                    });
+                }
             }
+            true
+        },
+    )?;
 
-            let mut all_matches = Vec::new();
-            for handle in handles {
-                let partial = handle
-                    .join()
-                    .map_err(|_| "Worker thread panicked during range scan".to_string())??;
-                all_matches.extend(partial);
-            }
-            Ok::<Vec<CompactMatch>, String>(all_matches)
-        })?
-    };
-
-    matches.sort_by(|a, b| {
-        a.address
-            .cmp(&b.address)
-            .then_with(|| a.value_type.cmp(&b.value_type))
-    });
-    matches.dedup_by(|a, b| a.address == b.address && a.value_type == b.value_type);
+    sort_and_dedup_matches(&mut matches);
 
     Ok(ScanSession {
         regions: regions.to_vec(),
@@ -2623,40 +2437,40 @@ pub fn scan_range_buffer_to(
     {
         match vtype {
             ValueType::Byte => {
-                let mn = min[0] as i8;
-                let mx = max[0] as i8;
-                scan_range_buffer_i8_neon(data, mn, mx, results);
-                return;
+                if let (Some(&mn), Some(&mx)) = (min.first(), max.first()) {
+                    scan_range_buffer_i8_neon(data, mn as i8, mx as i8, results);
+                    return;
+                }
             }
             ValueType::Short => {
-                let mn = i16::from_le_bytes(min[..2].try_into().unwrap());
-                let mx = i16::from_le_bytes(max[..2].try_into().unwrap());
-                scan_range_buffer_i16_neon(data, mn, mx, results);
-                return;
+                if let (Some(mn), Some(mx)) = (read_le_i16(min), read_le_i16(max)) {
+                    scan_range_buffer_i16_neon(data, mn, mx, results);
+                    return;
+                }
             }
             ValueType::Int => {
-                let mn = i32::from_le_bytes(min[..4].try_into().unwrap());
-                let mx = i32::from_le_bytes(max[..4].try_into().unwrap());
-                scan_range_buffer_i32_neon(data, mn, mx, results);
-                return;
+                if let (Some(mn), Some(mx)) = (read_le_i32(min), read_le_i32(max)) {
+                    scan_range_buffer_i32_neon(data, mn, mx, results);
+                    return;
+                }
             }
             ValueType::Long => {
-                let mn = i64::from_le_bytes(min[..8].try_into().unwrap());
-                let mx = i64::from_le_bytes(max[..8].try_into().unwrap());
-                scan_range_buffer_i64_neon(data, mn, mx, results);
-                return;
+                if let (Some(mn), Some(mx)) = (read_le_i64(min), read_le_i64(max)) {
+                    scan_range_buffer_i64_neon(data, mn, mx, results);
+                    return;
+                }
             }
             ValueType::Float => {
-                let mn = f32::from_le_bytes(min[..4].try_into().unwrap());
-                let mx = f32::from_le_bytes(max[..4].try_into().unwrap());
-                scan_range_buffer_f32_neon(data, mn, mx, results);
-                return;
+                if let (Some(mn), Some(mx)) = (read_le_f32(min), read_le_f32(max)) {
+                    scan_range_buffer_f32_neon(data, mn, mx, results);
+                    return;
+                }
             }
             ValueType::Double => {
-                let mn = f64::from_le_bytes(min[..8].try_into().unwrap());
-                let mx = f64::from_le_bytes(max[..8].try_into().unwrap());
-                scan_range_buffer_f64_neon(data, mn, mx, results);
-                return;
+                if let (Some(mn), Some(mx)) = (read_le_f64(min), read_le_f64(max)) {
+                    scan_range_buffer_f64_neon(data, mn, mx, results);
+                    return;
+                }
             }
             ValueType::Float16 => {}
         }
@@ -2676,126 +2490,70 @@ pub fn scan_range_buffer_to(
 // Group Scan (Heterogeneous & Uniform)
 // ============================================================
 
-fn scan_group_worker(
-    pid: u32,
-    tasks: &[ScanTask],
-    next_task: &AtomicUsize,
+/// Matches an ordered sequence of homogeneous or heterogeneous group items inside `data`,
+/// returning buffer offsets of matching `first_item` occurrences within `[0, emit_limit)`.
+pub(crate) fn find_group_matches_in_buffer(
+    data: &[u8],
+    emit_limit: usize,
     first_item: &GroupTargetItem,
     remaining_items: &[GroupTargetItem],
     distance: usize,
     remaining_size: usize,
-) -> Result<Vec<CompactMatch>, String> {
+    first_match_offsets: &mut Vec<usize>,
+) -> Vec<usize> {
     let first_step = first_item.value_type.size();
-    let mut matches = Vec::new();
-    let mut first_match_offsets = Vec::new();
-    let mut kpm_buf = kpm::KpmReadBuffer::with_capacity(CHUNK_SIZE);
-    let mut v2p = crate::v2p::V2pReader::new(pid)
-        .map_err(|e| format!("Failed to initialize V2P reader for PID {pid}: {e}"))?;
+    let clamped_limit = emit_limit.min(data.len());
+    first_match_offsets.clear();
+    scan_buffer_to(
+        &data[..clamped_limit],
+        &first_item.target_bytes,
+        first_item.value_type,
+        ScanOperator::Equal,
+        first_match_offsets,
+    );
 
-    loop {
-        if is_scan_cancelled() {
-            return Err("Scan cancelled".to_string());
-        }
+    let mut matched = Vec::new();
+    for &first_off in first_match_offsets.iter() {
+        let search_end = first_off
+            .saturating_add(distance)
+            .saturating_add(remaining_size)
+            .min(data.len());
 
-        let task_idx = next_task.fetch_add(1, Ordering::Relaxed);
-        let Some(&task) = tasks.get(task_idx) else {
-            break;
-        };
+        let mut all_found = true;
+        let mut prev_off = first_off;
+        let mut prev_step = first_step;
 
-        let read_len = (task.read_end - task.read_start) as usize;
-        if read_len < first_step {
-            continue;
-        }
+        for rem_item in remaining_items {
+            let mut found = false;
+            let rem_step = rem_item.value_type.size();
+            let mut scan_off = prev_off.saturating_add(prev_step);
 
-        let present_ranges = v2p.get_present_ranges(
-            task.read_start,
-            task.read_end,
-            crate::v2p::PAGE_FLAG_PRESENT,
-        )?;
-
-        for (start_addr, end_addr) in present_ranges {
-            if is_scan_cancelled() {
-                return Err("Scan cancelled".to_string());
+            // Step by 1 byte so heterogeneous structs with custom padding or packed layouts are never skipped
+            while scan_off + rem_step <= search_end {
+                if compare_values(
+                    &data[scan_off..scan_off + rem_step],
+                    &rem_item.target_bytes,
+                    rem_item.value_type,
+                    ScanOperator::Equal,
+                ) {
+                    found = true;
+                    prev_off = scan_off;
+                    prev_step = rem_step;
+                    break;
+                }
+                scan_off += 1;
             }
-            if start_addr >= task.emit_end {
+            if !found {
+                all_found = false;
                 break;
             }
-            let range_len = (end_addr - start_addr) as usize;
-            if range_len < first_step {
-                continue;
-            }
+        }
 
-            if let Ok(data) = kpm_buf.read(pid, start_addr, range_len) {
-                let emit_limit = (task.emit_end.saturating_sub(start_addr) as usize)
-                    .saturating_add(first_step.saturating_sub(1))
-                    .min(data.len());
-
-                first_match_offsets.clear();
-                scan_buffer_to(
-                    &data[..emit_limit],
-                    &first_item.target_bytes,
-                    first_item.value_type,
-                    ScanOperator::Equal,
-                    &mut first_match_offsets,
-                );
-
-                for &first_off in &first_match_offsets {
-                    let match_addr = start_addr + first_off as u64;
-                    if match_addr >= task.emit_end {
-                        continue;
-                    }
-
-                    let search_end = first_off
-                        .saturating_add(distance)
-                        .saturating_add(remaining_size)
-                        .min(data.len());
-
-                    let mut all_found = true;
-                    let mut prev_off = first_off;
-
-                    for rem_item in remaining_items {
-                        let mut found = false;
-                        let rem_step = rem_item.value_type.size();
-                        let mut scan_off = prev_off + first_step;
-
-                        // Step by 1 byte so heterogeneous structs with custom padding or packed layouts are never skipped
-                        while scan_off + rem_step <= search_end {
-                            if compare_values(
-                                &data[scan_off..scan_off + rem_step],
-                                &rem_item.target_bytes,
-                                rem_item.value_type,
-                                ScanOperator::Equal,
-                            ) {
-                                found = true;
-                                prev_off = scan_off;
-                                break;
-                            }
-                            scan_off += 1;
-                        }
-                        if !found {
-                            all_found = false;
-                            break;
-                        }
-                    }
-
-                    if all_found {
-                        let raw_val = bytes_to_raw_u64(
-                            &data[first_off..first_off + first_step],
-                            first_item.value_type,
-                        );
-                        matches.push(CompactMatch {
-                            address: match_addr,
-                            raw_value: raw_val,
-                            region_idx: task.region_idx as u32,
-                            value_type: first_item.value_type,
-                        });
-                    }
-                }
-            }
+        if all_found {
+            matched.push(first_off);
         }
     }
-
-    Ok(matches)
+    matched
 }
 
 pub fn scan_group(
@@ -2808,6 +2566,7 @@ pub fn scan_group(
 
     let (target_items, distance) = parse_group_spec(group_spec, default_value_type)?;
     let first_item = &target_items[0];
+    let first_step = first_item.value_type.size();
     let remaining_items = &target_items[1..];
     let remaining_size: usize = remaining_items
         .iter()
@@ -2816,58 +2575,45 @@ pub fn scan_group(
 
     let overlap = distance.saturating_add(remaining_size);
     let tasks = build_scan_tasks(regions, CHUNK_SIZE, overlap);
-    let worker_count = optimal_worker_count(tasks.len());
-    let next_task = AtomicUsize::new(0);
-
-    let mut matches = if tasks.is_empty() {
-        Vec::new()
-    } else if worker_count <= 1 {
-        scan_group_worker(
-            pid,
-            &tasks,
-            &next_task,
-            first_item,
-            remaining_items,
-            distance,
-            remaining_size,
-        )?
-    } else {
-        std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(worker_count);
-            for _ in 0..worker_count {
-                let tasks_ref = &tasks;
-                let next_task_ref = &next_task;
-                let handle = s.spawn(move || {
-                    scan_group_worker(
-                        pid,
-                        tasks_ref,
-                        next_task_ref,
-                        first_item,
-                        remaining_items,
-                        distance,
-                        remaining_size,
-                    )
+    let mut matches = run_parallel_scan_workers(
+        pid,
+        &tasks,
+        first_step,
+        "Worker thread panicked during group scan",
+        |task, start_addr, data, first_match_offsets, matches| {
+            let emit_limit = (task.emit_end.saturating_sub(start_addr) as usize)
+                .saturating_add(first_step.saturating_sub(1))
+                .min(data.len());
+            let hits = find_group_matches_in_buffer(
+                data,
+                emit_limit,
+                first_item,
+                remaining_items,
+                distance,
+                remaining_size,
+                first_match_offsets,
+            );
+            for first_off in hits {
+                let match_addr = start_addr + first_off as u64;
+                if match_addr >= task.emit_end {
+                    continue;
+                }
+                let raw_val = bytes_to_raw_u64(
+                    &data[first_off..first_off + first_step],
+                    first_item.value_type,
+                );
+                matches.push(CompactMatch {
+                    address: match_addr,
+                    raw_value: raw_val,
+                    region_idx: task.region_idx as u32,
+                    value_type: first_item.value_type,
                 });
-                handles.push(handle);
             }
+            true
+        },
+    )?;
 
-            let mut all_matches = Vec::new();
-            for handle in handles {
-                let partial = handle
-                    .join()
-                    .map_err(|_| "Worker thread panicked during group scan".to_string())??;
-                all_matches.extend(partial);
-            }
-            Ok::<Vec<CompactMatch>, String>(all_matches)
-        })?
-    };
-
-    matches.sort_by(|a, b| {
-        a.address
-            .cmp(&b.address)
-            .then_with(|| a.value_type.cmp(&b.value_type))
-    });
-    matches.dedup_by(|a, b| a.address == b.address && a.value_type == b.value_type);
+    sort_and_dedup_matches(&mut matches);
 
     Ok(ScanSession {
         regions: regions.to_vec(),
@@ -2943,7 +2689,8 @@ fn try_kernel_refine_matches(
     let sorted_regions = build_sorted_region_index(&session.regions);
     let mut updated_matches = Vec::with_capacity(session.matches.len().min(65536));
 
-    for (vt, candidates) in grouped {
+    let mut work = Vec::new();
+    for (vt, mut candidates) in grouped {
         if is_scan_cancelled() {
             return Err("Scan cancelled".to_string());
         }
@@ -2969,15 +2716,14 @@ fn try_kernel_refine_matches(
             (st, rop, crit)
         };
 
-        for chunk in candidates.chunks(kpm::HMKPM_MAX_REFINE_COUNT) {
+        if candidates.len() <= kpm::HMKPM_MAX_REFINE_COUNT {
             if is_scan_cancelled() {
                 return Err("Scan cancelled".to_string());
             }
-            let mut work = chunk.to_vec();
             let matched =
-                kpm::scan_refine_values(pid, scan_type, refine_op, criteria, &mut work, 0)?;
+                kpm::scan_refine_values(pid, scan_type, refine_op, criteria, &mut candidates, 0)?;
             updated_matches.reserve(matched);
-            for pair in work {
+            for pair in candidates {
                 let region_idx = find_region_idx(&sorted_regions, pair.va);
                 updated_matches.push(CompactMatch {
                     address: pair.va,
@@ -2986,14 +2732,30 @@ fn try_kernel_refine_matches(
                     value_type: vt,
                 });
             }
+        } else {
+            for chunk in candidates.chunks(kpm::HMKPM_MAX_REFINE_COUNT) {
+                if is_scan_cancelled() {
+                    return Err("Scan cancelled".to_string());
+                }
+                work.clear();
+                work.extend_from_slice(chunk);
+                let matched =
+                    kpm::scan_refine_values(pid, scan_type, refine_op, criteria, &mut work, 0)?;
+                updated_matches.reserve(matched);
+                for &pair in &work {
+                    let region_idx = find_region_idx(&sorted_regions, pair.va);
+                    updated_matches.push(CompactMatch {
+                        address: pair.va,
+                        raw_value: pair.value,
+                        region_idx,
+                        value_type: vt,
+                    });
+                }
+            }
         }
     }
 
-    updated_matches.sort_by(|a, b| {
-        a.address
-            .cmp(&b.address)
-            .then_with(|| a.value_type.cmp(&b.value_type))
-    });
+    sort_and_dedup_matches(&mut updated_matches);
 
     Ok(ScanSession {
         regions: session.regions.clone(),
@@ -3036,7 +2798,8 @@ fn try_kernel_refine_range(
     let sorted_regions = build_sorted_region_index(&session.regions);
     let mut updated_matches = Vec::with_capacity(session.matches.len().min(65536));
 
-    for (vt, candidates) in grouped {
+    let mut work = Vec::new();
+    for (vt, mut candidates) in grouped {
         if is_scan_cancelled() {
             return Err("Scan cancelled".to_string());
         }
@@ -3053,21 +2816,20 @@ fn try_kernel_refine_range(
             continue;
         };
 
-        for chunk in candidates.chunks(kpm::HMKPM_MAX_REFINE_COUNT) {
+        if candidates.len() <= kpm::HMKPM_MAX_REFINE_COUNT {
             if is_scan_cancelled() {
                 return Err("Scan cancelled".to_string());
             }
-            let mut work = chunk.to_vec();
             let matched = kpm::scan_refine_values(
                 pid,
                 scan_type,
                 kpm::HMKPM_REFINE_OP_RANGE,
                 criteria,
-                &mut work,
+                &mut candidates,
                 0,
             )?;
             updated_matches.reserve(matched);
-            for pair in work {
+            for pair in candidates {
                 let region_idx = find_region_idx(&sorted_regions, pair.va);
                 updated_matches.push(CompactMatch {
                     address: pair.va,
@@ -3076,14 +2838,36 @@ fn try_kernel_refine_range(
                     value_type: vt,
                 });
             }
+        } else {
+            for chunk in candidates.chunks(kpm::HMKPM_MAX_REFINE_COUNT) {
+                if is_scan_cancelled() {
+                    return Err("Scan cancelled".to_string());
+                }
+                work.clear();
+                work.extend_from_slice(chunk);
+                let matched = kpm::scan_refine_values(
+                    pid,
+                    scan_type,
+                    kpm::HMKPM_REFINE_OP_RANGE,
+                    criteria,
+                    &mut work,
+                    0,
+                )?;
+                updated_matches.reserve(matched);
+                for &pair in &work {
+                    let region_idx = find_region_idx(&sorted_regions, pair.va);
+                    updated_matches.push(CompactMatch {
+                        address: pair.va,
+                        raw_value: pair.value,
+                        region_idx,
+                        value_type: vt,
+                    });
+                }
+            }
         }
     }
 
-    updated_matches.sort_by(|a, b| {
-        a.address
-            .cmp(&b.address)
-            .then_with(|| a.value_type.cmp(&b.value_type))
-    });
+    sort_and_dedup_matches(&mut updated_matches);
 
     Ok(ScanSession {
         regions: session.regions.clone(),
@@ -3118,7 +2902,6 @@ pub fn filter_matches(
         }
     }
 
-    const BATCH_WINDOW: u64 = 65536;
     let items = &session.matches;
     let mut updated_matches = Vec::with_capacity(items.len());
 
@@ -3143,76 +2926,41 @@ pub fn filter_matches(
         targets_by_type.insert(vt, tb);
     }
 
-    let mut i = 0;
-    let mut kpm_buf = kpm::KpmReadBuffer::with_capacity(BATCH_WINDOW as usize + max_step);
-
-    while i < items.len() {
-        if is_scan_cancelled() {
-            return Err("Scan cancelled".to_string());
+    for_each_filter_window(pid, items, max_step, |m, buf_slice| {
+        let step = m.value_type.size();
+        if buf_slice.len() < step {
+            return;
         }
-        let base = items[i].address;
-        let region_idx = items[i].region_idx;
-        let mut j = i;
+        let current_bytes = &buf_slice[..step];
+        let target_bytes = match targets_by_type.get(&m.value_type) {
+            Some(Some(b)) => b.as_slice(),
+            _ => return,
+        };
 
-        while j < items.len()
-            && items[j].address < base + BATCH_WINDOW
-            && items[j].address >= base
-            && items[j].region_idx == region_idx
-        {
-            j += 1;
+        let matches_cond = if operator == ScanOperator::Update {
+            true
+        } else if operator.is_relative() {
+            compare_relative_values(
+                current_bytes,
+                m.raw_value,
+                target_bytes,
+                m.value_type,
+                operator,
+            )
+        } else {
+            compare_values(current_bytes, target_bytes, m.value_type, operator)
+        };
+
+        if matches_cond {
+            let new_raw = bytes_to_raw_u64(current_bytes, m.value_type);
+            updated_matches.push(CompactMatch {
+                address: m.address,
+                raw_value: new_raw,
+                region_idx: m.region_idx,
+                value_type: m.value_type,
+            });
         }
-
-        let block_len = (items[j - 1].address - base) as usize + max_step;
-        let block_slice = kpm_buf.read(pid, base, block_len).ok();
-
-        for m in &items[i..j] {
-            let step = m.value_type.size();
-            let mut single_buf = [0u8; 8];
-            let current_bytes = if let Some(block) = block_slice {
-                let off = (m.address - base) as usize;
-                if off + step <= block.len() {
-                    &block[off..off + step]
-                } else {
-                    continue;
-                }
-            } else if kpm::read_memory(pid, m.address, &mut single_buf[..step]).is_ok() {
-                &single_buf[..step]
-            } else {
-                continue;
-            };
-
-            let target_bytes = match targets_by_type.get(&m.value_type) {
-                Some(Some(b)) => b.as_slice(),
-                _ => continue,
-            };
-
-            let matches_cond = if operator == ScanOperator::Update {
-                true
-            } else if operator.is_relative() {
-                compare_relative_values(
-                    current_bytes,
-                    m.raw_value,
-                    target_bytes,
-                    m.value_type,
-                    operator,
-                )
-            } else {
-                compare_values(current_bytes, target_bytes, m.value_type, operator)
-            };
-
-            if matches_cond {
-                let new_raw = bytes_to_raw_u64(current_bytes, m.value_type);
-                updated_matches.push(CompactMatch {
-                    address: m.address,
-                    raw_value: new_raw,
-                    region_idx: m.region_idx,
-                    value_type: m.value_type,
-                });
-            }
-        }
-
-        i = j;
-    }
+    })?;
 
     Ok(ScanSession {
         regions: session.regions.clone(),
@@ -3247,7 +2995,6 @@ pub fn filter_range_matches(
         }
     }
 
-    const BATCH_WINDOW: u64 = 65536;
     let items = &session.matches;
     let mut updated_matches = Vec::with_capacity(items.len());
 
@@ -3272,62 +3019,27 @@ pub fn filter_range_matches(
         ranges_by_type.insert(vt, r);
     }
 
-    let mut i = 0;
-    let mut kpm_buf = kpm::KpmReadBuffer::with_capacity(BATCH_WINDOW as usize + max_step);
-
-    while i < items.len() {
-        if is_scan_cancelled() {
-            return Err("Scan cancelled".to_string());
+    for_each_filter_window(pid, items, max_step, |m, buf_slice| {
+        let step = m.value_type.size();
+        if buf_slice.len() < step {
+            return;
         }
-        let base = items[i].address;
-        let region_idx = items[i].region_idx;
-        let mut j = i;
+        let current_bytes = &buf_slice[..step];
+        let (min_bytes, max_bytes) = match ranges_by_type.get(&m.value_type) {
+            Some(Some((mn, mx))) => (mn.as_slice(), mx.as_slice()),
+            _ => return,
+        };
 
-        while j < items.len()
-            && items[j].address < base + BATCH_WINDOW
-            && items[j].address >= base
-            && items[j].region_idx == region_idx
-        {
-            j += 1;
+        if value_in_range(current_bytes, min_bytes, max_bytes, m.value_type) {
+            let new_raw = bytes_to_raw_u64(current_bytes, m.value_type);
+            updated_matches.push(CompactMatch {
+                address: m.address,
+                raw_value: new_raw,
+                region_idx: m.region_idx,
+                value_type: m.value_type,
+            });
         }
-
-        let block_len = (items[j - 1].address - base) as usize + max_step;
-        let block_slice = kpm_buf.read(pid, base, block_len).ok();
-
-        for m in &items[i..j] {
-            let step = m.value_type.size();
-            let mut single_buf = [0u8; 8];
-            let current_bytes = if let Some(block) = block_slice {
-                let off = (m.address - base) as usize;
-                if off + step <= block.len() {
-                    &block[off..off + step]
-                } else {
-                    continue;
-                }
-            } else if kpm::read_memory(pid, m.address, &mut single_buf[..step]).is_ok() {
-                &single_buf[..step]
-            } else {
-                continue;
-            };
-
-            let (min_bytes, max_bytes) = match ranges_by_type.get(&m.value_type) {
-                Some(Some((mn, mx))) => (mn.as_slice(), mx.as_slice()),
-                _ => continue,
-            };
-
-            if value_in_range(current_bytes, min_bytes, max_bytes, m.value_type) {
-                let new_raw = bytes_to_raw_u64(current_bytes, m.value_type);
-                updated_matches.push(CompactMatch {
-                    address: m.address,
-                    raw_value: new_raw,
-                    region_idx: m.region_idx,
-                    value_type: m.value_type,
-                });
-            }
-        }
-
-        i = j;
-    }
+    })?;
 
     Ok(ScanSession {
         regions: session.regions.clone(),
@@ -3367,76 +3079,39 @@ pub fn filter_obscured_matches(
     };
 
     let step = obscured_type.size();
-    const BATCH_WINDOW: u64 = 65536;
     let items = &session.matches;
     let mut updated_matches = Vec::with_capacity(items.len());
-
-    let mut i = 0;
-    let mut kpm_buf = kpm::KpmReadBuffer::with_capacity(BATCH_WINDOW as usize + step);
-
-    while i < items.len() {
-        if is_scan_cancelled() {
-            return Err("Scan cancelled".to_string());
+    for_each_filter_window(pid, items, step, |m, buf_slice| {
+        if buf_slice.len() < step {
+            return;
         }
-        let base = items[i].address;
-        let region_idx = items[i].region_idx;
-        let mut j = i;
-
-        while j < items.len()
-            && items[j].address < base + BATCH_WINDOW
-            && items[j].address >= base
-            && items[j].region_idx == region_idx
-        {
-            j += 1;
-        }
-
-        let block_len = (items[j - 1].address - base) as usize + step;
-        let block_slice = kpm_buf.read(pid, base, block_len).ok();
-
-        for m in &items[i..j] {
-            let mut single_buf = [0u8; 16];
-            let buf_slice: &[u8] = if let Some(block) = block_slice {
-                let off = (m.address - base) as usize;
-                if off + step <= block.len() {
-                    &block[off..off + step]
-                } else {
-                    continue;
-                }
-            } else if kpm::read_memory(pid, m.address, &mut single_buf[..step]).is_ok() {
-                &single_buf[..step]
-            } else {
-                continue;
+        let matched = if let Some(t32) = target_bits32 {
+            let (Some(k), Some(v)) = (read_le_u32(buf_slice), read_le_u32(&buf_slice[4..])) else {
+                return;
             };
-
-            let matched = if let Some(t32) = target_bits32 {
-                let k = u32::from_le_bytes(buf_slice[..4].try_into().unwrap());
-                let v = u32::from_le_bytes(buf_slice[4..8].try_into().unwrap());
-                (k ^ v) == t32
-            } else if let Some(t64) = target_bits64 {
-                let k = u64::from_le_bytes(buf_slice[..8].try_into().unwrap());
-                let v = u64::from_le_bytes(buf_slice[8..16].try_into().unwrap());
-                (k ^ v) == t64
-            } else {
-                false
+            (k ^ v) == t32
+        } else if let Some(t64) = target_bits64 {
+            let (Some(k), Some(v)) = (read_le_u64(buf_slice), read_le_u64(&buf_slice[8..])) else {
+                return;
             };
+            (k ^ v) == t64
+        } else {
+            false
+        };
 
-            if matched {
-                let raw_val = if let Some(t32) = target_bits32 {
-                    t32 as u64
-                } else {
-                    target_bits64.unwrap_or(0)
-                };
-                updated_matches.push(CompactMatch {
-                    address: m.address,
-                    raw_value: raw_val,
-                    region_idx: m.region_idx,
-                    value_type: m.value_type,
-                });
-            }
+        if matched {
+            let raw_val = target_bits32
+                .map(|v| v as u64)
+                .or(target_bits64)
+                .unwrap_or(0);
+            updated_matches.push(CompactMatch {
+                address: m.address,
+                raw_value: raw_val,
+                region_idx: m.region_idx,
+                value_type: m.value_type,
+            });
         }
-
-        i = j;
-    }
+    })?;
 
     Ok(ScanSession {
         regions: session.regions.clone(),
@@ -3453,76 +3128,36 @@ pub fn filter_big_double_matches(
     reset_scan_cancel();
 
     let target = BigDouble::parse(target_str)?;
-    const BATCH_WINDOW: u64 = 65536;
     const MAX_STRUCT_SIZE: usize = 16;
     let items = &session.matches;
     let mut updated_matches = Vec::with_capacity(items.len());
-
-    let mut i = 0;
-    let mut kpm_buf = kpm::KpmReadBuffer::with_capacity(BATCH_WINDOW as usize + MAX_STRUCT_SIZE);
-
-    while i < items.len() {
-        if is_scan_cancelled() {
-            return Err("Scan cancelled".to_string());
+    for_each_filter_window(pid, items, MAX_STRUCT_SIZE, |m, buf_slice| {
+        if buf_slice.len() < 12 {
+            return;
         }
-        let base = items[i].address;
-        let region_idx = items[i].region_idx;
-        let mut j = i;
+        let Some(m_val) = read_le_f64(buf_slice) else {
+            return;
+        };
+        let exp64 = if buf_slice.len() >= 16 {
+            read_le_i64(&buf_slice[8..]).unwrap_or(i64::MIN)
+        } else {
+            i64::MIN
+        };
+        let exp32 = read_le_i32(&buf_slice[8..])
+            .map(|e| e as i64)
+            .unwrap_or(i64::MIN);
 
-        while j < items.len()
-            && items[j].address < base + BATCH_WINDOW
-            && items[j].address >= base
-            && items[j].region_idx == region_idx
+        if (m_val - target.mantissa).abs() < 1e-5
+            && (exp64 == target.exponent || exp32 == target.exponent)
         {
-            j += 1;
+            updated_matches.push(CompactMatch {
+                address: m.address,
+                raw_value: target.mantissa.to_bits(),
+                region_idx: m.region_idx,
+                value_type: m.value_type,
+            });
         }
-
-        let block_len = (items[j - 1].address - base) as usize + MAX_STRUCT_SIZE;
-        let block_slice = kpm_buf.read(pid, base, block_len).ok();
-
-        for m in &items[i..j] {
-            let mut single_buf = [0u8; 16];
-            let buf_slice: &[u8] = if let Some(block) = block_slice {
-                let off = (m.address - base) as usize;
-                if off + MAX_STRUCT_SIZE <= block.len() {
-                    &block[off..off + MAX_STRUCT_SIZE]
-                } else if off + 12 <= block.len() {
-                    &block[off..off + 12]
-                } else {
-                    continue;
-                }
-            } else if kpm::read_memory(pid, m.address, &mut single_buf).is_ok() {
-                &single_buf
-            } else {
-                continue;
-            };
-
-            let m_val = f64::from_le_bytes(buf_slice[..8].try_into().unwrap());
-            let exp64 = if buf_slice.len() >= 16 {
-                i64::from_le_bytes(buf_slice[8..16].try_into().unwrap())
-            } else {
-                i64::MIN
-            };
-            let exp32 = if buf_slice.len() >= 12 {
-                i32::from_le_bytes(buf_slice[8..12].try_into().unwrap()) as i64
-            } else {
-                i64::MIN
-            };
-
-            if (m_val - target.mantissa).abs() < 1e-5
-                && (exp64 == target.exponent || exp32 == target.exponent)
-            {
-                updated_matches.push(CompactMatch {
-                    address: m.address,
-                    raw_value: target.mantissa.to_bits(),
-                    region_idx: m.region_idx,
-                    value_type: m.value_type,
-                });
-            }
-        }
-
-        i = j;
-    }
+    })?;
 
     Ok(ScanSession {
         regions: session.regions.clone(),
@@ -3532,8 +3167,61 @@ pub fn filter_big_double_matches(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    static TEST_ENGINE_MODE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn test_find_group_matches_three_heterogeneous_packed_items() {
+        let mut data = [0u8; 64];
+        // Packed layout: i64(1) at 0..8, byte(2) at 8, int(3) at 9..13
+        data[0..8].copy_from_slice(&1i64.to_le_bytes());
+        data[8] = 2u8;
+        data[9..13].copy_from_slice(&3i32.to_le_bytes());
+
+        let (items, dist) = parse_group_spec("i64:1; byte:2; int:3 : 16", ValueType::Int).unwrap();
+        let mut scratch = Vec::new();
+        let hits = find_group_matches_in_buffer(
+            &data,
+            data.len(),
+            &items[0],
+            &items[1..],
+            dist,
+            items[1..].iter().map(|i| i.value_type.size()).sum(),
+            &mut scratch,
+        );
+        assert_eq!(hits, vec![0]);
+    }
+
+    #[test]
+    fn test_scan_buffer_float_inf_and_nan_consistency() {
+        let mut data = Vec::new();
+        data.extend_from_slice(&f32::INFINITY.to_le_bytes());
+        data.extend_from_slice(&f32::NAN.to_le_bytes());
+        data.extend_from_slice(&1.0f32.to_le_bytes());
+
+        let mut eq_inf = Vec::new();
+        scan_buffer_to(
+            &data,
+            &f32::INFINITY.to_le_bytes(),
+            ValueType::Float,
+            ScanOperator::Equal,
+            &mut eq_inf,
+        );
+        assert_eq!(eq_inf, vec![0]);
+
+        let mut ne_one = Vec::new();
+        scan_buffer_to(
+            &data,
+            &1.0f32.to_le_bytes(),
+            ValueType::Float,
+            ScanOperator::NotEqual,
+            &mut ne_one,
+        );
+        assert_eq!(ne_one, vec![0, 4]);
+    }
 
     #[test]
     fn test_scan_buffer_i32() {
@@ -3946,6 +3634,9 @@ mod tests {
 
     #[test]
     fn test_strict_kernel_mode_rejects_unsupported_operator() {
+        let _guard = TEST_ENGINE_MODE_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let prev = get_scan_engine_mode();
         set_scan_engine_mode(ScanEngineMode::Kernel as u8);
         let res = scan_regions(1234, &[], "100", &[ValueType::Int], ScanOperator::Unknown);

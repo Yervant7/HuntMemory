@@ -59,8 +59,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,11 +77,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.yervant.huntmem.R
 import com.yervant.huntmem.backend.AttachedProcessRepository
+import com.yervant.huntmem.backend.HMemServiceConnection
 import com.yervant.huntmem.backend.MemoryEditor
 import com.yervant.huntmem.backend.MemoryEngine
-import com.yervant.huntmem.backend.MemoryScanManager
 import com.yervant.huntmem.backend.NativeBridge
-import com.yervant.huntmem.backend.ShellProcessProvider
 import com.yervant.huntmem.ui.DialogCallback
 import com.yervant.huntmem.ui.keyboard.KeyboardType
 import com.yervant.huntmem.ui.theme.FrozenIceCyan
@@ -88,11 +89,7 @@ import com.yervant.huntmem.ui.theme.MonospaceValueStyle
 import com.yervant.huntmem.ui.theme.TertiaryAmber
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -107,13 +104,6 @@ typealias AddressInfo = com.yervant.huntmem.backend.AddressInfo
  */
 object AddressTableRepository {
     val items = mutableStateListOf<AddressInfo>()
-
-    private val _itemsFlow = MutableStateFlow<List<AddressInfo>>(emptyList())
-    val itemsFlow: StateFlow<List<AddressInfo>> = _itemsFlow.asStateFlow()
-
-    private fun syncFlow() {
-        _itemsFlow.value = items.toList()
-    }
 
     fun addAddress(matchInfo: MatchInfo) {
         val existingIndex = items.indexOfFirst {
@@ -136,14 +126,12 @@ object AddressTableRepository {
                 )
             )
         }
-        syncFlow()
     }
 
     fun removeById(id: String) {
         val idx = items.indexOfFirst { it.id == id }
         if (idx != -1) {
             items.removeAt(idx)
-            syncFlow()
         }
     }
 
@@ -151,7 +139,6 @@ object AddressTableRepository {
         val idx = items.indexOfFirst { it.id == id }
         if (idx != -1) {
             items[idx] = items[idx].copy(isFrozen = isFrozen)
-            syncFlow()
         }
     }
 
@@ -159,12 +146,11 @@ object AddressTableRepository {
         for (i in items.indices) {
             items[i] = items[i].copy(isFrozen = isFrozen)
         }
-        syncFlow()
     }
 
     fun applyRefreshedItems(newList: List<AddressInfo>) {
         val updatedMap = newList.associateBy { it.id }
-        var changed = items.removeAll { it.id !in updatedMap }
+        items.removeAll { it.id !in updatedMap }
         for (i in items.indices) {
             val currentItem = items[i]
             val updatedItem = updatedMap[currentItem.id]
@@ -173,30 +159,22 @@ object AddressTableRepository {
                     currentItem.isFrozen != updatedItem.isFrozen)
             ) {
                 items[i] = updatedItem
-                changed = true
             }
-        }
-        if (changed) {
-            syncFlow()
         }
     }
 
     fun clear() {
         if (items.isNotEmpty()) {
             items.clear()
-            syncFlow()
         }
     }
 
-    fun onOverlayDestroyed(scope: CoroutineScope) {
+    fun onOverlayDestroyed() {
         val hadItems = items.isNotEmpty()
         clear()
         if (hadItems) {
-            scope.launch(Dispatchers.IO + NonCancellable) {
-                try {
-                    MemoryEditor().unfreezeAllGlobal()
-                } catch (_: Throwable) {
-                }
+            HMemServiceConnection.dispatchTeardown("unfreezeAllGlobal") {
+                MemoryEditor().unfreezeAllGlobal()
             }
         }
     }
@@ -218,9 +196,12 @@ fun AddressTableTab(
     val attachedPid by AttachedProcessRepository.attachedProcessPid.collectAsState()
     val hmkpmInfo by NativeBridge.hmkpmVersion.collectAsState()
     val isLockless = hmkpmInfo?.isLockless == true
+    val hasItems by remember {
+        derivedStateOf { savedAddressList.isNotEmpty() }
+    }
 
-    LaunchedEffect(savedAddressList.isNotEmpty(), attachedPid) {
-        if (savedAddressList.isEmpty()) return@LaunchedEffect
+    LaunchedEffect(hasItems, attachedPid) {
+        if (!hasItems) return@LaunchedEffect
         while (isActive) {
             val pid = AttachedProcessRepository.getAttachedPid()
             if (pid != null) {
@@ -302,13 +283,14 @@ fun AddressTableTab(
 
         // Single-Line Control Toolbar
         SingleLineControlToolbar(
+            hasItems = hasItems,
             dialogCallback = dialogCallback,
             coroutineScope = coroutineScope,
             context = context,
             isLockless = isLockless
         )
 
-        if (savedAddressList.isNotEmpty()) {
+        if (hasItems) {
             Text(
                 text = stringResource(R.string.address_table_edit_hint),
                 style = MaterialTheme.typography.labelSmall,
@@ -331,7 +313,7 @@ fun AddressTableTab(
                 AddressTableHeader()
                 HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-                if (savedAddressList.isEmpty()) {
+                if (!hasItems) {
                     Box(
                         modifier = Modifier.fillMaxSize(),
                         contentAlignment = Alignment.Center
@@ -439,13 +421,12 @@ fun AddressTableTab(
 
 @Composable
 private fun SingleLineControlToolbar(
+    hasItems: Boolean,
     dialogCallback: DialogCallback,
     coroutineScope: CoroutineScope,
     context: Context,
     isLockless: Boolean
 ) {
-    val hasItems = savedAddressList.isNotEmpty()
-
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -504,8 +485,9 @@ private fun SingleLineControlToolbar(
                     keyboardType = KeyboardType.NUMERIC,
                     onConfirm = { input ->
                         coroutineScope.launch {
+                            val snapshot = savedAddressList.toList()
                             withContext(Dispatchers.IO) {
-                                MemoryEditor().writeAll(savedAddressList, input)
+                                MemoryEditor().writeAll(snapshot, input)
                             }
                         }
                     },
@@ -878,12 +860,23 @@ private fun RowScope.TableCell(
     }
 }
 
+private fun parseBatchValue(valueStr: String, datatype: String): Any =
+    when (datatype.lowercase()) {
+        "byte" -> valueStr.toByteOrNull() ?: valueStr
+        "short" -> valueStr.toShortOrNull() ?: valueStr
+        "float16" -> valueStr.toFloatOrNull() ?: valueStr
+        "int" -> valueStr.toIntOrNull() ?: valueStr
+        "long" -> valueStr.toLongOrNull() ?: valueStr
+        "float" -> valueStr.toFloatOrNull() ?: valueStr
+        "double" -> valueStr.toDoubleOrNull() ?: valueStr
+        else -> valueStr.toLongOrNull() ?: valueStr
+    }
+
 private suspend fun refreshValue(
     context: Context,
     dialogCallback: DialogCallback,
     userInitiated: Boolean = false
 ) {
-    val mem = MemoryScanManager()
     val pid = AttachedProcessRepository.getAttachedPid()
 
     val err = context.getString(R.string.address_table_error_dialog_title)
@@ -897,24 +890,6 @@ private suspend fun refreshValue(
                 onDismiss = {}
             )
         }
-        return
-    }
-
-    val isRunning = withContext(Dispatchers.IO) {
-        ShellProcessProvider().isProcessRunning(pid.toString())
-    }
-
-    if (!isRunning) {
-        if (userInitiated) {
-            val pnr = context.getString(R.string.address_table_process_not_running_error)
-            dialogCallback.showInfoDialog(
-                title = err,
-                message = pnr,
-                onConfirm = {},
-                onDismiss = {}
-            )
-        }
-        AddressTableRepository.clear()
         return
     }
 
@@ -932,30 +907,62 @@ private suspend fun refreshValue(
     }
 
     val snapshot = savedAddressList.toList()
-    if (snapshot.isEmpty()) return
+    if (snapshot.isEmpty()) {
+        val alive = withContext(Dispatchers.IO) { NativeBridge.isProcessAlive(pid) }
+        if (!alive && userInitiated) {
+            val pnr = context.getString(R.string.address_table_process_not_running_error)
+            dialogCallback.showInfoDialog(title = err, message = pnr, onConfirm = {}, onDismiss = {})
+        }
+        return
+    }
 
-    val newList = withContext(Dispatchers.IO) {
+    val batchResult = withContext(Dispatchers.IO) {
+        val request = NativeBridge.encodeBatchReadRequest(
+            snapshot.map { it.matchInfo.address to it.matchInfo.valueType }
+        )
+        val responseBytes = NativeBridge.batchReadWithFreezeBinary(pid, request)
+        val decoded = NativeBridge.decodeBatchReadWithFreeze(responseBytes)
+            ?: return@withContext null
+        if (decoded.processDead) {
+            return@withContext decoded
+        }
+
         val editor = MemoryEditor()
-        val updated = mutableListOf<AddressInfo>()
-        snapshot.forEach { addrInfo ->
-            val isFrozenNow = NativeBridge.isAddressFrozen(pid, addrInfo.matchInfo.address)
-            val currentValue = mem.readMemory(
-                pid,
-                addrInfo.matchInfo.address,
-                addrInfo.matchInfo.valueType
-            )
-            if (currentValue != null) {
-                updated.add(
-                    addrInfo.copy(
-                        matchInfo = addrInfo.matchInfo.copy(prevValue = currentValue),
-                        isFrozen = isFrozenNow
-                    )
-                )
-            } else if (isFrozenNow) {
-                editor.unfreezeAddress(addrInfo)
+        for (i in snapshot.indices) {
+            val entry = decoded.entries.getOrNull(i) ?: continue
+            if (entry.valueStr == null && entry.isFrozen) {
+                editor.unfreezeAddress(snapshot[i])
             }
         }
-        updated
+        decoded
+    } ?: return
+
+    if (batchResult.processDead) {
+        if (userInitiated) {
+            val pnr = context.getString(R.string.address_table_process_not_running_error)
+            dialogCallback.showInfoDialog(
+                title = err,
+                message = pnr,
+                onConfirm = {},
+                onDismiss = {}
+            )
+        }
+        AddressTableRepository.clear()
+        return
+    }
+
+    val newList = ArrayList<AddressInfo>(snapshot.size)
+    for (i in snapshot.indices) {
+        val addrInfo = snapshot[i]
+        val entry = batchResult.entries.getOrNull(i) ?: continue
+        val valStr = entry.valueStr ?: continue
+        val parsedValue = parseBatchValue(valStr, addrInfo.matchInfo.valueType)
+        newList.add(
+            addrInfo.copy(
+                matchInfo = addrInfo.matchInfo.copy(prevValue = parsedValue),
+                isFrozen = entry.isFrozen
+            )
+        )
     }
 
     AddressTableRepository.applyRefreshedItems(newList)

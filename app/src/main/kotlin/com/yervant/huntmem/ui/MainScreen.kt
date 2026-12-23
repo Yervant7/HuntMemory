@@ -85,13 +85,13 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -128,10 +128,10 @@ import com.yervant.huntmem.ui.theme.ErrorRose
 import com.yervant.huntmem.ui.theme.SuccessEmerald
 import com.yervant.huntmem.ui.theme.TertiaryAmber
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import kotlin.time.Duration.Companion.milliseconds
+import kotlinx.coroutines.withTimeoutOrNull
 
 @SuppressLint("LocalContextGetResourceValueCall")
 @OptIn(ExperimentalMaterial3Api::class)
@@ -158,8 +158,11 @@ fun MainScreen(
         if (uri == null) return@rememberLauncherForActivityResult
         isExportingKpm = true
         coroutineScope.launch {
-            val result = KpmAssetExporter.exportBundledKpm(ctx, uri)
-            isExportingKpm = false
+            val result = try {
+                KpmAssetExporter.exportBundledKpm(ctx, uri)
+            } finally {
+                isExportingKpm = false
+            }
             result.onSuccess {
                 Toast.makeText(
                     ctx,
@@ -205,9 +208,9 @@ fun MainScreen(
         OemCompatibilityHelper.openOverlayPermissionSettings(ctx)
     }
 
-    val isServiceRunning by OverlayService.isServiceRunning.collectAsState()
-    val attachedPid by AttachedProcessRepository.attachedProcessPid.collectAsState()
-    val isRootServiceConnected by HMemServiceConnection.isConnected.collectAsState()
+    val isServiceRunning by OverlayService.isServiceRunning.collectAsStateWithLifecycle()
+    val attachedPid by AttachedProcessRepository.attachedProcessPid.collectAsStateWithLifecycle()
+    val isRootServiceConnected by HMemServiceConnection.isConnected.collectAsStateWithLifecycle()
 
     LaunchedEffect(Unit) {
         val rootResult = withContext(Dispatchers.IO) {
@@ -223,35 +226,31 @@ fun MainScreen(
     LaunchedEffect(isRootGranted, isRootServiceConnected, hmkpmRefreshTrigger) {
         when (isRootGranted) {
             true -> {
-                if (!isRootServiceConnected) {
-                    isCheckingHmkpm = true
-                    HMemServiceConnection.bind(ctx, force = hmkpmRefreshTrigger > 0)
-                    val connected = withContext(Dispatchers.IO) {
-                        var waitedMs = 0L
-                        while (!HMemServiceConnection.isConnected.value && waitedMs < 3500L) {
-                            delay(100L.milliseconds)
-                            waitedMs += 100L
-                        }
-                        HMemServiceConnection.isConnected.value
-                    }
-                    if (!connected) {
-                        isCheckingHmkpm = false
-                        isHmkpmReady = false
-                        return@LaunchedEffect
-                    }
-                }
-
                 isCheckingHmkpm = true
-                val ver = withContext(Dispatchers.IO) {
-                    try {
-                        getHmkpmVersionInfo(forceRefresh = true)
-                    } catch (_: Throwable) {
-                        null
+                try {
+                    if (!isRootServiceConnected) {
+                        HMemServiceConnection.bind(ctx, force = hmkpmRefreshTrigger > 0)
+                        val connected = withTimeoutOrNull(3500L) {
+                            HMemServiceConnection.isConnected.first { it }
+                        } == true
+                        if (!connected) {
+                            isHmkpmReady = false
+                            return@LaunchedEffect
+                        }
                     }
+
+                    val ver = withContext(Dispatchers.IO) {
+                        try {
+                            getHmkpmVersionInfo(forceRefresh = true)
+                        } catch (_: Throwable) {
+                            null
+                        }
+                    }
+                    hmkpmVersion = ver
+                    isHmkpmReady = ver?.available == true
+                } finally {
+                    isCheckingHmkpm = false
                 }
-                hmkpmVersion = ver
-                isHmkpmReady = ver?.available == true
-                isCheckingHmkpm = false
             }
             false -> {
                 isCheckingHmkpm = false
@@ -1026,11 +1025,14 @@ fun HmkpmInfoDialog(
         if (!isUpdatingFsnotify) {
             isUpdatingFsnotify = true
             coroutineScope.launch {
-                val updated = withContext(Dispatchers.IO) {
-                    NativeBridge.setFsnotifyUids(nextUids.toIntArray())
+                try {
+                    val updated = withContext(Dispatchers.IO) {
+                        NativeBridge.setFsnotifyUids(nextUids.toIntArray())
+                    }
+                    fsnotifyStatus = updated
+                } finally {
+                    isUpdatingFsnotify = false
                 }
-                fsnotifyStatus = updated
-                isUpdatingFsnotify = false
             }
         }
     }
@@ -1311,14 +1313,17 @@ fun HmkpmInfoDialog(
                                                 if (selected) return@clickable
                                                 isUpdatingFsnotify = true
                                                 coroutineScope.launch {
-                                                    val updated = withContext(Dispatchers.IO) {
-                                                        NativeBridge.setFsnotifyMode(code)
+                                                    try {
+                                                        val updated = withContext(Dispatchers.IO) {
+                                                            NativeBridge.setFsnotifyMode(code)
+                                                        }
+                                                        fsnotifyStatus = updated
+                                                        if (updated.available) {
+                                                            onFsnotifyModeChanged(updated.mode)
+                                                        }
+                                                    } finally {
+                                                        isUpdatingFsnotify = false
                                                     }
-                                                    fsnotifyStatus = updated
-                                                    if (updated.available) {
-                                                        onFsnotifyModeChanged(updated.mode)
-                                                    }
-                                                    isUpdatingFsnotify = false
                                                 }
                                             }
                                     ) {

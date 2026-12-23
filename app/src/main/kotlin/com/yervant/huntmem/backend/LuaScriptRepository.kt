@@ -23,12 +23,10 @@ package com.yervant.huntmem.backend
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
-import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.charset.StandardCharsets
@@ -53,123 +51,153 @@ data class LuaScriptItem(
  */
 object LuaScriptRepository {
 
-    private val repositoryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-
     private val _userScripts = MutableStateFlow<List<LuaScriptItem>>(emptyList())
     val userScripts = _userScripts.asStateFlow()
 
     private val _activeScript = MutableStateFlow<LuaScriptItem?>(null)
     val activeScript = _activeScript.asStateFlow()
 
+    private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> =
+        try {
+            Result.success(block())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+
     fun getPresets(): List<LuaScriptItem> = emptyList()
 
     fun getScriptsDirectory(context: Context): File {
-        val dir = File(context.filesDir, "scripts")
+        val dir = File(context.applicationContext.filesDir, "scripts")
         if (!dir.exists()) {
             dir.mkdirs()
         }
         return dir
     }
 
-    fun loadAllScripts(context: Context) {
-        repositoryScope.launch {
-            val list = withContext(Dispatchers.IO) {
-                val dir = getScriptsDirectory(context)
-                val files = dir.listFiles { file ->
-                    file.isFile && (file.name.endsWith(".lua", ignoreCase = true) || file.name.endsWith(".txt", ignoreCase = true))
-                } ?: emptyArray()
+    suspend fun loadAllScripts(context: Context) {
+        val appContext = context.applicationContext
+        val list = withContext(Dispatchers.IO) {
+            val dir = getScriptsDirectory(appContext)
+            val files = dir.listFiles { file ->
+                file.isFile && (file.name.endsWith(".lua", ignoreCase = true) || file.name.endsWith(".txt", ignoreCase = true))
+            } ?: emptyArray()
 
-                files.sortedByDescending { it.lastModified() }.mapNotNull { file ->
-                    runCatching {
-                        val content = file.readText(StandardCharsets.UTF_8)
-                        LuaScriptItem(
-                            id = "file_${file.name}",
-                            name = file.name,
-                            content = content,
-                            isPreset = false,
-                            lastModified = file.lastModified(),
-                            sizeBytes = file.length(),
-                            description = "Imported / User Script (${formatFileSize(file.length())})"
-                        )
-                    }.getOrNull()
+            files.sortedByDescending { it.lastModified() }.mapNotNull { file ->
+                runCatchingCancellable {
+                    val content = file.readText(StandardCharsets.UTF_8)
+                    LuaScriptItem(
+                        id = "file_${file.name}",
+                        name = file.name,
+                        content = content,
+                        isPreset = false,
+                        lastModified = file.lastModified(),
+                        sizeBytes = file.length(),
+                        description = "Imported / User Script (${formatFileSize(file.length())})"
+                    )
+                }.getOrNull()
+            }
+        }
+        _userScripts.value = list
+    }
+
+    suspend fun saveScript(context: Context, name: String, content: String): Result<LuaScriptItem> {
+        val appContext = context.applicationContext
+        return withContext(Dispatchers.IO) {
+            try {
+                val sanitizedName = sanitizeFilename(name)
+                val dir = getScriptsDirectory(appContext)
+                val targetFile = File(dir, sanitizedName)
+                targetFile.writeText(content, StandardCharsets.UTF_8)
+
+                val item = LuaScriptItem(
+                    id = "file_${targetFile.name}",
+                    name = targetFile.name,
+                    content = content,
+                    isPreset = false,
+                    lastModified = targetFile.lastModified(),
+                    sizeBytes = targetFile.length(),
+                    description = "Imported / User Script (${formatFileSize(targetFile.length())})"
+                )
+
+                loadAllScripts(appContext)
+                _activeScript.value = item
+                Result.success(item)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
+        }
+    }
+
+    suspend fun deleteScript(context: Context, scriptId: String): Boolean {
+        val appContext = context.applicationContext
+        return withContext(Dispatchers.IO) {
+            val fileName = scriptId.removePrefix("file_")
+            val dir = getScriptsDirectory(appContext)
+            val targetFile = File(dir, fileName)
+            val isWithinDir = runCatchingCancellable {
+                targetFile.canonicalFile.parentFile == dir.canonicalFile
+            }.getOrDefault(false)
+            if (!isWithinDir) {
+                return@withContext false
+            }
+            val deleted = if (targetFile.exists()) targetFile.delete() else false
+            if (deleted) {
+                loadAllScripts(appContext)
+                if (_activeScript.value?.id == scriptId) {
+                    _activeScript.value = null
                 }
             }
-            _userScripts.value = list
+            deleted
         }
     }
 
-    suspend fun saveScript(context: Context, name: String, content: String): Result<LuaScriptItem> = withContext(Dispatchers.IO) {
-        runCatching {
-            val sanitizedName = sanitizeFilename(name)
-            val dir = getScriptsDirectory(context)
-            val targetFile = File(dir, sanitizedName)
-            targetFile.writeText(content, StandardCharsets.UTF_8)
-
-            val item = LuaScriptItem(
-                id = "file_${targetFile.name}",
-                name = targetFile.name,
-                content = content,
-                isPreset = false,
-                lastModified = targetFile.lastModified(),
-                sizeBytes = targetFile.length(),
-                description = "Imported / User Script (${formatFileSize(targetFile.length())})"
-            )
-
-            loadAllScripts(context)
-            _activeScript.value = item
-            item
-        }
-    }
-
-    suspend fun deleteScript(context: Context, scriptId: String): Boolean = withContext(Dispatchers.IO) {
-        val fileName = scriptId.removePrefix("file_")
-        val dir = getScriptsDirectory(context)
-        val targetFile = File(dir, fileName)
-        val deleted = if (targetFile.exists()) targetFile.delete() else false
-        if (deleted) {
-            loadAllScripts(context)
-            if (_activeScript.value?.id == scriptId) {
-                _activeScript.value = null
-            }
-        }
-        deleted
-    }
-
-    suspend fun importFromUri(context: Context, uri: Uri): Result<LuaScriptItem> = withContext(Dispatchers.IO) {
-        runCatching {
-            var displayName = "imported_script.lua"
-            context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-                val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (nameIndex != -1 && cursor.moveToFirst()) {
-                    val name = cursor.getString(nameIndex)
-                    if (!name.isNullOrBlank()) {
-                        displayName = name
+    suspend fun importFromUri(context: Context, uri: Uri): Result<LuaScriptItem> {
+        val appContext = context.applicationContext
+        return withContext(Dispatchers.IO) {
+            try {
+                var displayName = "imported_script.lua"
+                val projection = arrayOf(OpenableColumns.DISPLAY_NAME)
+                appContext.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+                    val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIndex != -1 && cursor.moveToFirst()) {
+                        val name = cursor.getString(nameIndex)
+                        if (!name.isNullOrBlank()) {
+                            displayName = name
+                        }
                     }
                 }
+
+                val sanitizedName = sanitizeFilename(displayName)
+                val content = appContext.contentResolver.openInputStream(uri)?.use { stream ->
+                    stream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
+                } ?: throw IllegalStateException("Could not read file from selected URI")
+
+                val dir = getScriptsDirectory(appContext)
+                val targetFile = File(dir, sanitizedName)
+                targetFile.writeText(content, StandardCharsets.UTF_8)
+
+                val item = LuaScriptItem(
+                    id = "file_${targetFile.name}",
+                    name = targetFile.name,
+                    content = content,
+                    isPreset = false,
+                    lastModified = targetFile.lastModified(),
+                    sizeBytes = targetFile.length(),
+                    description = "Imported Script (${formatFileSize(targetFile.length())})"
+                )
+
+                loadAllScripts(appContext)
+                _activeScript.value = item
+                Result.success(item)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Result.failure(t)
             }
-
-            val sanitizedName = sanitizeFilename(displayName)
-            val content = context.contentResolver.openInputStream(uri)?.use { stream ->
-                stream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
-            } ?: throw IllegalStateException("Could not read file from selected URI")
-
-            val dir = getScriptsDirectory(context)
-            val targetFile = File(dir, sanitizedName)
-            targetFile.writeText(content, StandardCharsets.UTF_8)
-
-            val item = LuaScriptItem(
-                id = "file_${targetFile.name}",
-                name = targetFile.name,
-                content = content,
-                isPreset = false,
-                lastModified = targetFile.lastModified(),
-                sizeBytes = targetFile.length(),
-                description = "Imported Script (${formatFileSize(targetFile.length())})"
-            )
-
-            loadAllScripts(context)
-            _activeScript.value = item
-            item
         }
     }
 

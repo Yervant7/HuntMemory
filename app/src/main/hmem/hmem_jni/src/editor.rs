@@ -27,19 +27,17 @@ use crate::kpm::{self, KpmError};
 use crate::logger;
 use crate::types::*;
 
-/// Writes raw bytes into target process memory, validating that the page(s)
-/// containing the address range are present in physical RAM via V2P before writing.
-pub fn write_raw_bytes(pid: u32, address: u64, bytes: &[u8]) -> Result<(), String> {
-    if bytes.is_empty() {
+/// Validates that both start and end pages of `[address, address + len)` are resident in RAM.
+fn ensure_span_resident(pid: u32, address: u64, len: usize) -> Result<(), String> {
+    if len == 0 {
         return Ok(());
     }
-
     if !crate::v2p::is_page_present(pid, address, crate::v2p::PAGE_FLAG_PRESENT)? {
         return Err(format!("Write aborted: Page not resident at 0x{address:x}"));
     }
 
     let page_size = crate::v2p::system_page_size();
-    let end_addr = address.saturating_add(bytes.len() as u64 - 1);
+    let end_addr = address.saturating_add(len as u64 - 1);
     if end_addr / page_size != address / page_size
         && !crate::v2p::is_page_present(pid, end_addr, crate::v2p::PAGE_FLAG_PRESENT)?
     {
@@ -47,7 +45,16 @@ pub fn write_raw_bytes(pid: u32, address: u64, bytes: &[u8]) -> Result<(), Strin
             "Write aborted: End page not resident at 0x{end_addr:x}"
         ));
     }
+    Ok(())
+}
 
+/// Writes raw bytes into target process memory, validating that the page(s)
+/// containing the address range are present in physical RAM via V2P before writing.
+pub fn write_raw_bytes(pid: u32, address: u64, bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    ensure_span_resident(pid, address, bytes.len())?;
     kpm::write_memory(pid, address, bytes)
         .map_err(|e| format!("KPM write failed for 0x{address:x}: {e}"))
 }
@@ -81,18 +88,15 @@ fn generate_random_key64() -> u64 {
     nanos ^ 0xA5A55A5A5A5AA5A5
 }
 
-/// Writes an XOR-encoded obscured value pair to memory
+/// Writes an XOR-encoded obscured value pair to memory.
 pub fn write_obscured(
     pid: u32,
     address: u64,
     value_str: &str,
     obscured_type: ObscuredType,
 ) -> Result<(), String> {
-    if !crate::v2p::is_page_present(pid, address, crate::v2p::PAGE_FLAG_PRESENT)? {
-        return Err(format!(
-            "Write obscured aborted: Page not resident at 0x{address:x}"
-        ));
-    }
+    let pair_size = obscured_type.size();
+    ensure_span_resident(pid, address, pair_size)?;
 
     let s = value_str.trim();
     match obscured_type {
@@ -104,7 +108,7 @@ pub fn write_obscured(
             // Attempt to preserve existing cryptoKey if readable, or generate a fresh key
             let mut buf = [0u8; 8];
             let key = if kpm::read_memory(pid, address, &mut buf).is_ok() {
-                u32::from_le_bytes(buf[..4].try_into().unwrap())
+                read_le_u32(&buf).unwrap_or_else(generate_random_key32)
             } else {
                 generate_random_key32()
             };
@@ -114,14 +118,14 @@ pub fn write_obscured(
             out[..4].copy_from_slice(&key.to_le_bytes());
             out[4..8].copy_from_slice(&hidden.to_le_bytes());
 
-            write_raw_bytes(pid, address, &out)
+            kpm::write_memory(pid, address, &out)
                 .map_err(|e| format!("Write ObscuredInt failed at 0x{address:x}: {e}"))
         }
         ObscuredType::ObscuredFloat => {
             let target: f32 = s.parse().map_err(|e| format!("Invalid float '{s}': {e}"))?;
             let mut buf = [0u8; 8];
             let key = if kpm::read_memory(pid, address, &mut buf).is_ok() {
-                u32::from_le_bytes(buf[..4].try_into().unwrap())
+                read_le_u32(&buf).unwrap_or_else(generate_random_key32)
             } else {
                 generate_random_key32()
             };
@@ -131,7 +135,7 @@ pub fn write_obscured(
             out[..4].copy_from_slice(&key.to_le_bytes());
             out[4..8].copy_from_slice(&hidden.to_le_bytes());
 
-            write_raw_bytes(pid, address, &out)
+            kpm::write_memory(pid, address, &out)
                 .map_err(|e| format!("Write ObscuredFloat failed at 0x{address:x}: {e}"))
         }
         ObscuredType::ObscuredDouble => {
@@ -140,7 +144,7 @@ pub fn write_obscured(
                 .map_err(|e| format!("Invalid double '{s}': {e}"))?;
             let mut buf = [0u8; 16];
             let key = if kpm::read_memory(pid, address, &mut buf).is_ok() {
-                u64::from_le_bytes(buf[..8].try_into().unwrap())
+                read_le_u64(&buf).unwrap_or_else(generate_random_key64)
             } else {
                 generate_random_key64()
             };
@@ -150,7 +154,7 @@ pub fn write_obscured(
             out[..8].copy_from_slice(&key.to_le_bytes());
             out[8..16].copy_from_slice(&hidden.to_le_bytes());
 
-            write_raw_bytes(pid, address, &out)
+            kpm::write_memory(pid, address, &out)
                 .map_err(|e| format!("Write ObscuredDouble failed at 0x{address:x}: {e}"))
         }
         ObscuredType::ObscuredLong => {
@@ -160,7 +164,7 @@ pub fn write_obscured(
 
             let mut buf = [0u8; 16];
             let key = if kpm::read_memory(pid, address, &mut buf).is_ok() {
-                u64::from_le_bytes(buf[..8].try_into().unwrap())
+                read_le_u64(&buf).unwrap_or_else(generate_random_key64)
             } else {
                 generate_random_key64()
             };
@@ -170,47 +174,54 @@ pub fn write_obscured(
             out[..8].copy_from_slice(&key.to_le_bytes());
             out[8..16].copy_from_slice(&hidden.to_le_bytes());
 
-            write_raw_bytes(pid, address, &out)
+            kpm::write_memory(pid, address, &out)
                 .map_err(|e| format!("Write ObscuredLong failed at 0x{address:x}: {e}"))
         }
     }
 }
 
-/// Writes a BigDouble scientific structure (mantissa & exponent) to memory
-pub fn write_big_double(pid: u32, address: u64, value_str: &str) -> Result<(), String> {
-    if !crate::v2p::is_page_present(pid, address, crate::v2p::PAGE_FLAG_PRESENT)? {
-        return Err(format!(
-            "Write BigDouble aborted: Page not resident at 0x{address:x}"
-        ));
+/// Encodes a `BigDouble` into either 12-byte `{ f64, i32 }` or 16-byte `{ f64, i64 }` layout.
+///
+/// Negative exponents or values outside `i32` always use the 16-byte sign-extended representation
+/// to avoid truncating `i64` or leaving stale zeroed upper bytes in 16-byte structs.
+pub(crate) fn encode_big_double_bytes(
+    target: BigDouble,
+    existing_16: Option<&[u8; 16]>,
+) -> ([u8; 16], usize) {
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&target.mantissa.to_le_bytes());
+
+    let fits_i32 = i32::try_from(target.exponent).ok();
+    let use_exp32 = match (existing_16, fits_i32) {
+        (Some(buf), Some(exp_i32)) if exp_i32 >= 0 => {
+            let existing_exp32 = read_le_i32(&buf[8..12]).unwrap_or(0);
+            let upper = read_le_u32(&buf[12..16]).unwrap_or(0);
+            upper == 0 && existing_exp32 != 0
+        }
+        _ => false,
+    };
+
+    if use_exp32 && let Some(exp_i32) = fits_i32 {
+        out[8..12].copy_from_slice(&exp_i32.to_le_bytes());
+        (out, 12)
+    } else {
+        out[8..16].copy_from_slice(&target.exponent.to_le_bytes());
+        (out, 16)
     }
+}
+
+/// Writes a BigDouble scientific structure (mantissa & exponent) to memory.
+pub fn write_big_double(pid: u32, address: u64, value_str: &str) -> Result<(), String> {
+    ensure_span_resident(pid, address, 16)?;
 
     let target = BigDouble::parse(value_str)?;
 
     let mut buf = [0u8; 16];
-    let is_exp32 = if kpm::read_memory(pid, address, &mut buf).is_ok() {
-        // Detect 12-byte layout { f64 mantissa, i32 exponent }:
-        // If upper 4 bytes of the exponent region are zero but lower 4 bytes are non-zero,
-        // the struct likely uses a 32-bit exponent.
-        let exp32 = i32::from_le_bytes(buf[8..12].try_into().unwrap());
-        let upper = u32::from_le_bytes(buf[12..16].try_into().unwrap());
-        upper == 0 && exp32 != 0
-    } else {
-        false
-    };
+    let existing = kpm::read_memory(pid, address, &mut buf).ok().map(|()| &buf);
+    let (out, len) = encode_big_double_bytes(target, existing);
 
-    if is_exp32 {
-        let mut out = [0u8; 12];
-        out[..8].copy_from_slice(&target.mantissa.to_le_bytes());
-        out[8..12].copy_from_slice(&(target.exponent as i32).to_le_bytes());
-        write_raw_bytes(pid, address, &out)
-            .map_err(|e| format!("Write BigDouble (32-bit exp) failed at 0x{address:x}: {e}"))
-    } else {
-        let mut out = [0u8; 16];
-        out[..8].copy_from_slice(&target.mantissa.to_le_bytes());
-        out[8..16].copy_from_slice(&target.exponent.to_le_bytes());
-        write_raw_bytes(pid, address, &out)
-            .map_err(|e| format!("Write BigDouble failed at 0x{address:x}: {e}"))
-    }
+    kpm::write_memory(pid, address, &out[..len])
+        .map_err(|e| format!("Write BigDouble ({len}-byte layout) failed at 0x{address:x}: {e}"))
 }
 
 /// Writes multiple values in a batch. Returns the count of successful writes.
@@ -279,10 +290,10 @@ pub fn batch_write(pid: u32, writes: &[(u64, String, ValueType)]) -> Result<u32,
 ///
 /// Returns the number of successful writes.
 pub fn batch_write_binary(pid: u32, payload: &[u8]) -> Result<u32, String> {
-    if payload.len() < 4 {
+    let Some(count_u32) = read_le_u32(payload) else {
         return Ok(0);
-    }
-    let count = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+    };
+    let count = count_u32 as usize;
     let mut offset = 4;
     let mut writes: Vec<(u64, &[u8])> = Vec::with_capacity(count.min(4096));
 
@@ -290,8 +301,13 @@ pub fn batch_write_binary(pid: u32, payload: &[u8]) -> Result<u32, String> {
         if offset + 10 > payload.len() {
             break;
         }
-        let addr = u64::from_le_bytes(payload[offset..offset + 8].try_into().unwrap());
-        let len = u16::from_le_bytes(payload[offset + 8..offset + 10].try_into().unwrap()) as usize;
+        let Some(addr) = read_le_u64(&payload[offset..offset + 8]) else {
+            break;
+        };
+        let Some(len_u16) = read_le_u16(&payload[offset + 8..offset + 10]) else {
+            break;
+        };
+        let len = len_u16 as usize;
         offset += 10;
         if offset + len > payload.len() {
             break;
@@ -349,13 +365,14 @@ const MAX_CONSECUTIVE_FREEZE_FAILURES: u32 = 50;
 struct FreezeItem {
     pid: u32,
     address: u64,
-    bytes: Vec<u8>,
+    bytes: Arc<[u8]>,
     consecutive_failures: u32,
 }
 
 struct FreezeState {
     items: HashMap<(u32, u64), FreezeItem>,
     running: bool,
+    worker_alive: bool,
     interval_ms: u64,
 }
 
@@ -369,25 +386,128 @@ impl FreezeEngine {
             Mutex::new(FreezeState {
                 items: HashMap::new(),
                 running: true,
+                worker_alive: true,
                 interval_ms: 100,
             }),
             Condvar::new(),
         ));
 
         let state_clone = state.clone();
-        let _ = thread::Builder::new()
+        if let Err(e) = thread::Builder::new()
             .name("hmem-freeze".into())
             .spawn(move || {
                 Self::worker_loop(state_clone);
-            });
+            })
+        {
+            logger::error(
+                "FreezeEngine",
+                &format!("Failed to spawn hmem-freeze worker thread: {e}"),
+            );
+            let mut s = state.0.lock().unwrap_or_else(|err| err.into_inner());
+            s.worker_alive = false;
+            s.running = false;
+        }
 
         Self { state }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_freeze_cycle(
+        items_to_write: &[FreezeItem],
+        by_pid: &mut HashMap<u32, Vec<usize>>,
+        writes_buf: &mut Vec<(u64, Arc<[u8]>)>,
+        batch_buf: &mut kpm::AlignedHeapBuf,
+        dead_pids: &mut Vec<u32>,
+        succeeded: &mut Vec<(u32, u64)>,
+        failed: &mut Vec<(u32, u64)>,
+    ) -> bool {
+        for indices in by_pid.values_mut() {
+            indices.clear();
+        }
+        dead_pids.clear();
+        succeeded.clear();
+        failed.clear();
+
+        for (idx, item) in items_to_write.iter().enumerate() {
+            by_pid.entry(item.pid).or_default().push(idx);
+        }
+
+        let mut clear_all_lockless = false;
+
+        'pid_loop: for (&pid, indices) in by_pid.iter() {
+            if indices.is_empty() {
+                continue;
+            }
+            if indices.len() == 1 {
+                let item = &items_to_write[indices[0]];
+                match kpm::write_memory_checked(pid, item.address, &item.bytes) {
+                    Ok(()) => succeeded.push((pid, item.address)),
+                    Err(KpmError::Lockless(_)) => {
+                        clear_all_lockless = true;
+                        break 'pid_loop;
+                    }
+                    Err(KpmError::ProcessDead { .. }) => dead_pids.push(pid),
+                    Err(KpmError::Io(_)) => failed.push((pid, item.address)),
+                }
+                continue;
+            }
+
+            writes_buf.clear();
+            for &idx in indices {
+                let item = &items_to_write[idx];
+                writes_buf.push((item.address, Arc::clone(&item.bytes)));
+            }
+
+            match kpm::write_batch_checked_with_buf(pid, writes_buf, batch_buf) {
+                Ok(written) if written == writes_buf.len() => {
+                    for (addr, _) in writes_buf.iter() {
+                        succeeded.push((pid, *addr));
+                    }
+                }
+                Ok(_) | Err(KpmError::Io(_)) => {
+                    // Isolate failing addresses individually so valid ones stay active
+                    // while permanently unmapped addresses accrue failures and get pruned.
+                    for (addr, data) in writes_buf.iter() {
+                        match kpm::write_memory_checked(pid, *addr, data.as_ref()) {
+                            Ok(()) => succeeded.push((pid, *addr)),
+                            Err(KpmError::Lockless(_)) => {
+                                clear_all_lockless = true;
+                                break 'pid_loop;
+                            }
+                            Err(KpmError::ProcessDead { .. }) => {
+                                dead_pids.push(pid);
+                                continue 'pid_loop;
+                            }
+                            Err(KpmError::Io(_)) => failed.push((pid, *addr)),
+                        }
+                    }
+                }
+                Err(KpmError::Lockless(_)) => {
+                    clear_all_lockless = true;
+                    break 'pid_loop;
+                }
+                Err(KpmError::ProcessDead { .. }) => dead_pids.push(pid),
+            }
+        }
+
+        // Release stale empty PID buckets so exited processes do not linger in the map.
+        by_pid.retain(|_, indices| !indices.is_empty());
+
+        clear_all_lockless
+    }
+
     fn worker_loop(state: Arc<(Mutex<FreezeState>, Condvar)>) {
         let (lock, cvar) = &*state;
+        let mut items_to_write: Vec<FreezeItem> = Vec::new();
+        let mut by_pid: HashMap<u32, Vec<usize>> = HashMap::new();
+        let mut writes_buf: Vec<(u64, Arc<[u8]>)> = Vec::new();
+        let mut batch_buf = kpm::AlignedHeapBuf::new(0);
+        let mut dead_pids: Vec<u32> = Vec::new();
+        let mut succeeded: Vec<(u32, u64)> = Vec::new();
+        let mut failed: Vec<(u32, u64)> = Vec::new();
+
         loop {
-            let (items_to_write, interval) = {
+            let interval = {
                 let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
                 while s.running && s.items.is_empty() {
                     s = cvar.wait(s).unwrap_or_else(|e| e.into_inner());
@@ -395,75 +515,24 @@ impl FreezeEngine {
                 if !s.running {
                     break;
                 }
-                let items: Vec<FreezeItem> = s.items.values().cloned().collect();
-                let interval = s.interval_ms;
-                (items, interval)
+                items_to_write.clear();
+                items_to_write.extend(s.items.values().cloned());
+                s.interval_ms
             };
 
             if items_to_write.is_empty() {
                 continue;
             }
 
-            // Group frozen items by PID to dispatch writes in a single batch syscall
-            let mut by_pid: HashMap<u32, Vec<(u64, &[u8])>> = HashMap::new();
-            for item in &items_to_write {
-                by_pid
-                    .entry(item.pid)
-                    .or_default()
-                    .push((item.address, item.bytes.as_slice()));
-            }
-
-            let mut clear_all_lockless = false;
-            let mut dead_pids: Vec<u32> = Vec::new();
-            let mut succeeded: Vec<(u32, u64)> = Vec::new();
-            let mut failed: Vec<(u32, u64)> = Vec::new();
-
-            'pid_loop: for (pid, writes) in by_pid {
-                if writes.len() == 1 {
-                    let (addr, data) = writes[0];
-                    match kpm::write_memory_checked(pid, addr, data) {
-                        Ok(()) => succeeded.push((pid, addr)),
-                        Err(KpmError::Lockless(_)) => {
-                            clear_all_lockless = true;
-                            break 'pid_loop;
-                        }
-                        Err(KpmError::ProcessDead { .. }) => dead_pids.push(pid),
-                        Err(KpmError::Io(_)) => failed.push((pid, addr)),
-                    }
-                    continue;
-                }
-
-                match kpm::write_batch_checked(pid, &writes) {
-                    Ok(written) if written == writes.len() => {
-                        for &(addr, _) in &writes {
-                            succeeded.push((pid, addr));
-                        }
-                    }
-                    Ok(_) | Err(KpmError::Io(_)) => {
-                        // Isolate failing addresses individually so valid ones stay active
-                        // while permanently unmapped addresses accrue failures and get pruned.
-                        for &(addr, data) in &writes {
-                            match kpm::write_memory_checked(pid, addr, data) {
-                                Ok(()) => succeeded.push((pid, addr)),
-                                Err(KpmError::Lockless(_)) => {
-                                    clear_all_lockless = true;
-                                    break 'pid_loop;
-                                }
-                                Err(KpmError::ProcessDead { .. }) => {
-                                    dead_pids.push(pid);
-                                    continue 'pid_loop;
-                                }
-                                Err(KpmError::Io(_)) => failed.push((pid, addr)),
-                            }
-                        }
-                    }
-                    Err(KpmError::Lockless(_)) => {
-                        clear_all_lockless = true;
-                        break 'pid_loop;
-                    }
-                    Err(KpmError::ProcessDead { .. }) => dead_pids.push(pid),
-                }
-            }
+            let clear_all_lockless = Self::dispatch_freeze_cycle(
+                &items_to_write,
+                &mut by_pid,
+                &mut writes_buf,
+                &mut batch_buf,
+                &mut dead_pids,
+                &mut succeeded,
+                &mut failed,
+            );
 
             let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
             if !s.running {
@@ -482,7 +551,7 @@ impl FreezeEngine {
                 continue;
             }
 
-            for dead_pid in dead_pids {
+            for &dead_pid in &dead_pids {
                 let before = s.items.len();
                 s.items.retain(|&(p, _), _| p != dead_pid);
                 let removed = before.saturating_sub(s.items.len());
@@ -496,13 +565,13 @@ impl FreezeEngine {
                 }
             }
 
-            for key in succeeded {
+            for &key in &succeeded {
                 if let Some(item) = s.items.get_mut(&key) {
                     item.consecutive_failures = 0;
                 }
             }
 
-            for key in failed {
+            for &key in &failed {
                 let should_prune = if let Some(item) = s.items.get_mut(&key) {
                     item.consecutive_failures = item.consecutive_failures.saturating_add(1);
                     item.consecutive_failures >= MAX_CONSECUTIVE_FREEZE_FAILURES
@@ -545,17 +614,23 @@ impl FreezeEngine {
         value: &str,
         value_type: ValueType,
     ) -> Result<(), String> {
+        let (lock, cvar) = &*self.state;
+        {
+            let s = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !s.worker_alive {
+                return Err("Freeze worker thread unavailable".to_string());
+            }
+        }
         let bytes = value_str_to_bytes(value, value_type)?;
         write_raw_bytes(pid, address, &bytes)?;
 
-        let (lock, cvar) = &*self.state;
         let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
         s.items.insert(
             (pid, address),
             FreezeItem {
                 pid,
                 address,
-                bytes,
+                bytes: Arc::from(bytes),
                 consecutive_failures: 0,
             },
         );
@@ -581,6 +656,19 @@ impl FreezeEngine {
         let (lock, _) = &*self.state;
         let s = lock.lock().unwrap_or_else(|e| e.into_inner());
         s.items.contains_key(&(pid, address))
+    }
+
+    /// Queries frozen state for a batch of addresses under a single mutex acquisition.
+    pub fn frozen_flags_batch(&self, pid: u32, addresses: &[u64]) -> Vec<bool> {
+        if addresses.is_empty() {
+            return Vec::new();
+        }
+        let (lock, _) = &*self.state;
+        let s = lock.lock().unwrap_or_else(|e| e.into_inner());
+        addresses
+            .iter()
+            .map(|&addr| s.items.contains_key(&(pid, addr)))
+            .collect()
     }
 }
 
@@ -819,8 +907,41 @@ pub fn write_xor_value(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_encode_big_double_bytes_avoids_negative_or_overflow_truncation() {
+        let mut existing = [0u8; 16];
+        existing[8..12].copy_from_slice(&6i32.to_le_bytes());
+
+        let pos = BigDouble {
+            mantissa: 2.5,
+            exponent: 8,
+        };
+        let (_, len_pos) = encode_big_double_bytes(pos, Some(&existing));
+        assert_eq!(len_pos, 12);
+
+        let neg = BigDouble {
+            mantissa: 2.5,
+            exponent: -5,
+        };
+        let (out_neg, len_neg) = encode_big_double_bytes(neg, Some(&existing));
+        assert_eq!(len_neg, 16);
+        assert_eq!(i64::from_le_bytes(out_neg[8..16].try_into().unwrap()), -5);
+
+        let huge = BigDouble {
+            mantissa: 1.0,
+            exponent: (i32::MAX as i64) + 10,
+        };
+        let (out_huge, len_huge) = encode_big_double_bytes(huge, Some(&existing));
+        assert_eq!(len_huge, 16);
+        assert_eq!(
+            i64::from_le_bytes(out_huge[8..16].try_into().unwrap()),
+            (i32::MAX as i64) + 10
+        );
+    }
 
     #[test]
     fn test_normalize_arm64_user_va_strips_tbi_mte_tag() {
@@ -857,5 +978,45 @@ mod tests {
             vec![0, 0x10, 0x20]
         );
         assert_eq!(build_kernel_chain_offsets(&[-0x8]), vec![0, -0x8]);
+    }
+
+    #[test]
+    fn test_freeze_engine_frozen_flags_batch() {
+        let mut items = HashMap::new();
+        items.insert(
+            (42, 0x1000),
+            FreezeItem {
+                pid: 42,
+                address: 0x1000,
+                bytes: Arc::from([1u8, 0, 0, 0].as_slice()),
+                consecutive_failures: 0,
+            },
+        );
+        items.insert(
+            (99, 0x2000),
+            FreezeItem {
+                pid: 99,
+                address: 0x2000,
+                bytes: Arc::from([2u8, 0, 0, 0].as_slice()),
+                consecutive_failures: 0,
+            },
+        );
+        let engine = FreezeEngine {
+            state: Arc::new((
+                Mutex::new(FreezeState {
+                    items,
+                    running: false,
+                    worker_alive: false,
+                    interval_ms: 100,
+                }),
+                Condvar::new(),
+            )),
+        };
+
+        assert_eq!(
+            engine.frozen_flags_batch(42, &[0x1000, 0x2000, 0x3000]),
+            vec![true, false, false]
+        );
+        assert!(engine.frozen_flags_batch(42, &[]).is_empty());
     }
 }

@@ -23,10 +23,13 @@ package com.yervant.huntmem.ui.overlay.tabs
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.drawable.Drawable
+import android.util.LruCache
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.yervant.huntmem.backend.AttachedProcessRepository
+import com.yervant.huntmem.backend.HMemServiceConnection
+import com.yervant.huntmem.backend.NativeBridge
 import com.yervant.huntmem.backend.ProcessInfo
 import com.yervant.huntmem.backend.ShellProcessProvider
 import kotlinx.coroutines.Dispatchers
@@ -38,8 +41,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withContext
 import kotlin.time.Duration.Companion.seconds
 
 enum class ProcessFilterType {
@@ -61,9 +66,15 @@ data class ProcessItemData(
 
 class ProcessViewModel(private val packageManager: PackageManager) : ViewModel() {
 
+    private companion object {
+        const val APP_METADATA_CACHE_SIZE = 128
+    }
+
     private val processBackend = ShellProcessProvider()
-    private val appMetadataCache = ConcurrentHashMap<String, CachedAppMetadata>()
+    private val appMetadataCache = LruCache<String, CachedAppMetadata>(APP_METADATA_CACHE_SIZE)
     private var refreshJob: Job? = null
+    private var inFlightRefresh: Job? = null
+    private val refreshMutex = Mutex()
 
     private val _allProcesses = MutableStateFlow<List<ProcessItemData>>(emptyList())
 
@@ -108,10 +119,6 @@ class ProcessViewModel(private val packageManager: PackageManager) : ViewModel()
         initialValue = emptyList()
     )
 
-    init {
-        startAutoRefresh()
-    }
-
     fun onSearchQueryChanged(query: String) {
         _searchQuery.value = query
     }
@@ -121,10 +128,17 @@ class ProcessViewModel(private val packageManager: PackageManager) : ViewModel()
     }
 
     fun onAttachRequest(process: ProcessInfo) {
-        if (!processBackend.isProcessRunning(process.pid)) {
-            return
+        val pidInt = process.pid.toIntOrNull() ?: return
+        viewModelScope.launch(Dispatchers.IO) {
+            val alive = if (HMemServiceConnection.service != null) {
+                NativeBridge.isProcessAlive(pidInt)
+            } else {
+                processBackend.isProcessRunning(process.pid)
+            }
+            if (alive) {
+                AttachedProcessRepository.setAttachedProcess(pidInt)
+            }
         }
-        AttachedProcessRepository.setAttachedProcess(process.pid.toInt())
     }
 
     fun onDetachRequest() {
@@ -132,54 +146,78 @@ class ProcessViewModel(private val packageManager: PackageManager) : ViewModel()
     }
 
     fun onRefresh() {
-        refreshProcessList()
-    }
-
-    private fun startAutoRefresh() {
-        refreshJob?.cancel()
-        refreshJob = viewModelScope.launch {
-            while (true) {
-                refreshProcessList()
-                delay(10.seconds)
-            }
+        if (inFlightRefresh?.isActive == true) return
+        inFlightRefresh = viewModelScope.launch {
+            refreshProcessList()
         }
     }
 
-    private fun refreshProcessList() {
-        viewModelScope.launch(Dispatchers.IO) {
-            val rawProcesses = processBackend.getRunningProcesses()
+    fun getAppIcon(packageName: String): Drawable? = appMetadataCache.get(packageName)?.icon
 
-            val items = rawProcesses.map { proc ->
-                val cached = appMetadataCache[proc.packageName]
-                if (cached != null) {
-                    ProcessItemData(
-                        info = proc.copy(icon = cached.icon),
-                        appLabel = cached.label,
-                        isSystemApp = cached.isSystemApp
-                    )
-                } else {
-                    val metadata = try {
-                        val appInfo = packageManager.getApplicationInfo(proc.packageName, 0)
-                        val label = packageManager.getApplicationLabel(appInfo).toString()
-                        val icon = packageManager.getApplicationIcon(appInfo)
-                        val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
-                        CachedAppMetadata(label, icon, isSystem)
-                    } catch (_: PackageManager.NameNotFoundException) {
-                        CachedAppMetadata(proc.packageName.substringAfterLast('.'), null, false)
-                    }
-                    appMetadataCache[proc.packageName] = metadata
-                    ProcessItemData(
-                        info = proc.copy(icon = metadata.icon),
-                        appLabel = metadata.label,
-                        isSystemApp = metadata.isSystemApp
-                    )
+    /**
+     * Enables or pauses periodic process enumeration so `ps` only runs while the
+     * Processes tab is actively visible in the overlay.
+     */
+    fun setAutoRefreshActive(active: Boolean) {
+        if (active) {
+            if (refreshJob?.isActive == true) return
+            refreshJob = viewModelScope.launch {
+                while (isActive) {
+                    refreshProcessList()
+                    delay(10.seconds)
                 }
             }
-            _allProcesses.value = items
+        } else {
+            refreshJob?.cancel()
+            refreshJob = null
+            inFlightRefresh?.cancel()
+            inFlightRefresh = null
+        }
+    }
+
+    private suspend fun refreshProcessList() {
+        if (!refreshMutex.tryLock()) return
+        try {
+            withContext(Dispatchers.IO) {
+                val rawProcesses = processBackend.getRunningProcesses()
+
+                val items = rawProcesses.map { proc ->
+                    val cached = appMetadataCache.get(proc.packageName)
+                    if (cached != null) {
+                        ProcessItemData(
+                            info = proc,
+                            appLabel = cached.label,
+                            isSystemApp = cached.isSystemApp
+                        )
+                    } else {
+                        val metadata = try {
+                            val appInfo = packageManager.getApplicationInfo(proc.packageName, 0)
+                            val label = packageManager.getApplicationLabel(appInfo).toString()
+                            val icon = packageManager.getApplicationIcon(appInfo)
+                            val isSystem = (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                            CachedAppMetadata(label, icon, isSystem)
+                        } catch (_: PackageManager.NameNotFoundException) {
+                            CachedAppMetadata(proc.packageName.substringAfterLast('.'), null, false)
+                        }
+                        appMetadataCache.put(proc.packageName, metadata)
+                        ProcessItemData(
+                            info = proc,
+                            appLabel = metadata.label,
+                            isSystemApp = metadata.isSystemApp
+                        )
+                    }
+                }
+                _allProcesses.value = items
+            }
+        } finally {
+            refreshMutex.unlock()
         }
     }
 
     override fun onCleared() {
+        super.onCleared()
         refreshJob?.cancel()
+        inFlightRefresh?.cancel()
+        appMetadataCache.evictAll()
     }
 }

@@ -20,13 +20,15 @@
 
 package com.yervant.huntmem.ui.overlay.tabs
 
+import com.yervant.huntmem.backend.HMemServiceConnection
 import com.yervant.huntmem.backend.MemoryEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Lifecycle-scoped controller for executing and cancelling Lua 5.4 scripts.
@@ -38,8 +40,13 @@ import kotlinx.coroutines.launch
 class LuaScriptRunner(
     private val scope: CoroutineScope
 ) {
+    private companion object {
+        val globalRunId = AtomicLong(0L)
+    }
+
     private val lock = Any()
     private var activeJob: Job? = null
+    private var stopJob: Job? = null
 
     /**
      * Starts executing a Lua script against [pid] on `Dispatchers.IO`.
@@ -56,12 +63,16 @@ class LuaScriptRunner(
                 return
             }
 
+            val pendingStop = stopJob
+            val currentRunId = globalRunId.incrementAndGet()
             LuaUiBridge.setDialogsEnabled(true)
             LuaUiBridge.setScriptRunning(true)
             LuaUiBridge.postLog("[Script] Starting execution...")
 
             activeJob = scope.launch(Dispatchers.IO) {
+                val job = currentCoroutineContext()[Job]
                 try {
+                    pendingStop?.join()
                     val result = MemoryEngine.runLuaScript(pid, scriptCode)
                     result.onSuccess { res ->
                         if (res.success) {
@@ -77,10 +88,14 @@ class LuaScriptRunner(
                 } catch (e: Throwable) {
                     LuaUiBridge.postLog("[Execution Failed] ${e.message}")
                 } finally {
-                    LuaUiBridge.cancelPendingDialog()
-                    LuaUiBridge.setScriptRunning(false)
+                    if (globalRunId.get() == currentRunId) {
+                        LuaUiBridge.cancelPendingDialog()
+                        LuaUiBridge.setScriptRunning(false)
+                    }
                     synchronized(lock) {
-                        activeJob = null
+                        if (activeJob === job) {
+                            activeJob = null
+                        }
                     }
                 }
             }
@@ -94,8 +109,11 @@ class LuaScriptRunner(
     fun stop() {
         LuaUiBridge.postLog("[Script] Stopping script execution...")
         LuaUiBridge.cancelPendingDialog()
-        scope.launch(Dispatchers.IO + NonCancellable) {
+        val dispatchedStop = HMemServiceConnection.dispatchTeardown("stopLuaScript") {
             MemoryEngine.stopLuaScript()
+        }
+        synchronized(lock) {
+            stopJob = dispatchedStop
         }
     }
 
@@ -107,12 +125,16 @@ class LuaScriptRunner(
         val hadActiveScript: Boolean
         synchronized(lock) {
             hadActiveScript = activeJob?.isActive == true || LuaUiBridge.isScriptRunning.value
+            globalRunId.incrementAndGet()
         }
         LuaUiBridge.setDialogsEnabled(false)
         LuaUiBridge.cancelPendingDialog()
         if (hadActiveScript) {
-            scope.launch(Dispatchers.IO + NonCancellable) {
+            val dispatchedStop = HMemServiceConnection.dispatchTeardown("shutdownLuaScript") {
                 MemoryEngine.stopLuaScript()
+            }
+            synchronized(lock) {
+                stopJob = dispatchedStop
             }
         }
         synchronized(lock) {

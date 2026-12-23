@@ -93,6 +93,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -112,10 +113,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.yervant.huntmem.R
 import com.yervant.huntmem.backend.AttachedProcessRepository
+import com.yervant.huntmem.backend.HMemServiceConnection
 import com.yervant.huntmem.backend.MemoryEngine
 import com.yervant.huntmem.backend.MemoryScanManager
 import com.yervant.huntmem.backend.NativeBridge
-import com.yervant.huntmem.backend.ShellProcessProvider
 import com.yervant.huntmem.ui.CustomDialog
 import com.yervant.huntmem.ui.DialogCallback
 import com.yervant.huntmem.ui.keyboard.KeyboardType
@@ -127,7 +128,6 @@ import com.yervant.huntmem.ui.theme.SuccessEmerald
 import com.yervant.huntmem.ui.theme.TertiaryAmber
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -190,21 +190,16 @@ object MemoryScanRepository {
     val isScanOnGoing: MutableState<Boolean> = mutableStateOf(false)
     val isRefreshOnGoing: MutableState<Boolean> = mutableStateOf(false)
 
-    fun onOverlayDestroyed(scope: CoroutineScope) {
-        MemoryEngine.cancelScan()
+    fun onOverlayDestroyed() {
         val sessionIds = tabs.map { it.id.toString() }
         tabs.clear()
         selectedTabIndex.intValue = 0
         isScanOnGoing.value = false
         isRefreshOnGoing.value = false
-        if (sessionIds.isNotEmpty()) {
-            scope.launch(Dispatchers.IO + NonCancellable) {
-                for (sid in sessionIds) {
-                    try {
-                        NativeBridge.clearSession(sid)
-                    } catch (_: Throwable) {
-                    }
-                }
+        HMemServiceConnection.dispatchTeardown("clearScanSessions") {
+            MemoryEngine.cancelScan()
+            for (sid in sessionIds) {
+                NativeBridge.clearSession(sid)
             }
         }
     }
@@ -235,7 +230,7 @@ private fun addTab(
     return newTab
 }
 
-private fun ensureInitialTab(context: Context) {
+internal fun ensureInitialTab(context: Context) {
     ensureSettingsLoaded(context)
     if (tabs.isEmpty()) {
         addTab(context)
@@ -375,14 +370,17 @@ fun getCurrentScanOption(): ScanOptions {
 fun MemoryScanTab(
     context: Context,
     dialogCallback: DialogCallback,
+    memoryScanRunner: MemoryScanRunner,
     modifier: Modifier = Modifier,
     onNavigateToProcesses: () -> Unit = {}
 ) {
-    ensureInitialTab(context)
-
     val currentTab = tabs.getOrNull(selectedTabIndex.intValue)
     if (currentTab != null) {
-        LaunchedEffect(currentTab.id, currentTab.currentMatchesList.value.isNotEmpty()) {
+        val hasMatches by remember(currentTab) {
+            derivedStateOf { currentTab.currentMatchesList.value.isNotEmpty() }
+        }
+        LaunchedEffect(currentTab.id, hasMatches) {
+            if (!hasMatches) return@LaunchedEffect
             while (isActive) {
                 val matchCount = synchronized(currentTab.matches) { currentTab.matches.size }
                 if (matchCount in 1..200) {
@@ -406,6 +404,7 @@ fun MemoryScanTab(
             coroutineScope = coroutineScope,
             context = context,
             dialogCallback = dialogCallback,
+            memoryScanRunner = memoryScanRunner,
             onNavigateToProcesses = onNavigateToProcesses,
             modifier = Modifier.padding(padding)
         )
@@ -437,7 +436,7 @@ suspend fun refreshValues(
     }
 
     val isRunning = withContext(Dispatchers.IO) {
-        ShellProcessProvider().isProcessRunning(pid.toString())
+        NativeBridge.isProcessAlive(pid)
     }
     if (!isRunning) {
         if (userInitiated) {
@@ -497,10 +496,12 @@ fun MemoryMenu(
     coroutineScope: CoroutineScope,
     context: Context,
     dialogCallback: DialogCallback,
+    memoryScanRunner: MemoryScanRunner,
     onNavigateToProcesses: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val attachedPid by AttachedProcessRepository.attachedProcessPid.collectAsState()
+    val pendingScanError by memoryScanRunner.pendingError.collectAsState()
     val isAttached = attachedPid != null
     val showErrorDialog = remember { mutableStateOf(false) }
     val errorDialogMsg = remember { mutableStateOf("") }
@@ -508,6 +509,16 @@ fun MemoryMenu(
     val showSyntaxHelpDialog = remember { mutableStateOf(false) }
     var copyToTabRequest by remember { mutableStateOf<CopyToTabRequest?>(null) }
     var isLoadingMore by remember { mutableStateOf(false) }
+
+    LaunchedEffect(pendingScanError) {
+        val message = pendingScanError ?: return@LaunchedEffect
+        dialogCallback.showInfoDialog(
+            title = context.getString(R.string.memory_menu_error_dialog_title),
+            message = message,
+            onConfirm = { memoryScanRunner.consumeError() },
+            onDismiss = { memoryScanRunner.consumeError() }
+        )
+    }
 
     LaunchedEffect(showErrorDialog.value) {
         if (showErrorDialog.value) {
@@ -738,34 +749,11 @@ fun MemoryMenu(
                         isCurrentSaved = currentTab.isCurrentSaved.value,
                         nextScanEnabled = isAttached && !isScanOnGoing.value && !isRefreshOnGoing.value,
                         nextScanClicked = {
-                            coroutineScope.launch {
-                                val wasInitial = !currentTab.initialScanDone.value
-                                onNextScanClicked(
-                                    scanOptions = getCurrentScanOption(),
-                                    onBeforeScanStart = { isScanOnGoing.value = true },
-                                    onScanDone = {
-                                        isScanOnGoing.value = false
-                                        if (wasInitial) {
-                                            currentTab.title.value = currentTab.scanInputVal.value.ifBlank {
-                                                "? (Unknown)"
-                                            }
-                                        }
-                                        currentTab.initialScanDone.value = true
-                                        updateMatches(context, currentTab)
-                                    },
-                                    onScanError = { e: Exception ->
-                                        isScanOnGoing.value = false
-                                        errorDialogMsg.value = formatFriendlyScanError(
-                                            context = context,
-                                            error = e,
-                                            input = currentTab.scanInputVal.value,
-                                            valueType = getCurrentScanOption().valueType
-                                        )
-                                        showErrorDialog.value = true
-                                    },
-                                    tabState = currentTab
-                                )
-                            }
+                            memoryScanRunner.startScan(
+                                context = context,
+                                tabState = currentTab,
+                                scanOptions = getCurrentScanOption()
+                            )
                         },
                         newScanEnabled = isAttached && currentTab.initialScanDone.value && !isScanOnGoing.value,
                         newScanClicked = {

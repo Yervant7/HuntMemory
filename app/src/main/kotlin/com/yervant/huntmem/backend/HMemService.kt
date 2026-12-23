@@ -21,12 +21,17 @@
 package com.yervant.huntmem.backend
 
 import android.content.Intent
+import android.os.Binder
 import android.os.IBinder
+import android.os.Parcel
+import android.os.Process
 import android.util.Log
 import com.topjohnwu.superuser.ipc.RootService
 import com.yervant.huntmem.IHMemService
 import com.yervant.huntmem.ILuaUiCallback
 import org.json.JSONObject
+import java.io.File
+import java.io.IOException
 
 class HMemService : RootService() {
     companion object {
@@ -70,24 +75,36 @@ class HMemService : RootService() {
     }
 
     override fun onBind(intent: Intent): IBinder {
-        val customLibDir = intent.getStringExtra("NATIVE_LIB_DIR")
-        val sandboxDumpsDir = intent.getStringExtra("SANDBOX_DUMPS_DIR")
-        Log.i(TAG, "onBind in root daemon. NATIVE_LIB_DIR = $customLibDir")
+        val trustedLibDir = resolveTrustedNativeLibDir(intent.getStringExtra("NATIVE_LIB_DIR"))
+        val trustedSandboxDumpsDir = resolveTrustedSandboxDumpDir(intent.getStringExtra("SANDBOX_DUMPS_DIR"))
+        val trustedClientUid = resolveTrustedClientUid()
+        Log.i(TAG, "onBind in root daemon. trustedLibDir = $trustedLibDir")
 
-        // Load the JNI library in the root process Context with explicit path fallback
+        // Load the JNI library in the root process Context strictly from the verified app directory
         try {
-            NativeBridge.loadLibrary(this, customLibDir)
+            NativeBridge.loadLibrary(this, trustedLibDir)
         } catch (e: Throwable) {
             Log.e(TAG, "Failed to load native library in HMemService: ${e.message}", e)
         }
 
-        if (NativeBridge.isLoaded && !sandboxDumpsDir.isNullOrBlank()) {
+        if (NativeBridge.isLoaded && trustedSandboxDumpsDir != null) {
             safeNativeVoidCall("nativeSetSandboxDumpDir") {
-                NativeBridge.nativeSetSandboxDumpDir(sandboxDumpsDir)
+                NativeBridge.nativeSetSandboxDumpDir(trustedSandboxDumpsDir)
             }
         }
 
         return object : IHMemService.Stub() {
+            override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+                if (code in IBinder.FIRST_CALL_TRANSACTION..IBinder.LAST_CALL_TRANSACTION) {
+                    val callingUid = Binder.getCallingUid()
+                    if (callingUid == Process.myUid() || callingUid != trustedClientUid) {
+                        Log.e(TAG, "Blocked unauthorized IPC transaction $code from uid=$callingUid")
+                        throw SecurityException("Access denied: unauthorized caller UID.")
+                    }
+                }
+                return super.onTransact(code, data, reply, flags)
+            }
+
             override fun nativeIsHmkpmAvailable(): Boolean =
                 safeNativeCall("nativeIsHmkpmAvailable", false) {
                     NativeBridge.nativeIsHmkpmAvailable()
@@ -195,6 +212,16 @@ class HMemService : RootService() {
             override fun nativeIsAddressFrozen(pid: Int, address: Long): Boolean =
                 safeNativeCall("nativeIsAddressFrozen", false) {
                     NativeBridge.nativeIsAddressFrozen(pid, address)
+                }
+
+            override fun nativeIsProcessAlive(pid: Int): Boolean =
+                safeNativeCall("nativeIsProcessAlive", false) {
+                    NativeBridge.nativeIsProcessAlive(pid)
+                }
+
+            override fun nativeBatchReadWithFreezeBinary(pid: Int, payload: ByteArray): ByteArray? =
+                safeNativeCall("nativeBatchReadWithFreezeBinary", null) {
+                    NativeBridge.nativeBatchReadWithFreezeBinary(pid, payload)
                 }
 
             override fun nativeRunLuaScript(pid: Int, script: String, callback: ILuaUiCallback?): String {
@@ -414,5 +441,71 @@ class HMemService : RootService() {
                 NativeBridge.nativeCopyMatchesToSession(sourceSessionId, targetSessionId, addresses)
             }
         }
+    }
+
+    private fun resolveTrustedClientUid(): Int =
+        runCatching { packageManager.getPackageUid(packageName, 0) }
+            .getOrElse { applicationInfo.uid }
+
+    private fun resolveTrustedNativeLibDir(intentLibDir: String?): String? {
+        val expectedLibDir = runCatching {
+            applicationInfo.nativeLibraryDir
+                ?.takeIf { it.isNotBlank() }
+                ?: packageManager.getApplicationInfo(packageName, 0).nativeLibraryDir
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: return null
+
+        val expectedPath = try {
+            File(expectedLibDir).canonicalPath
+        } catch (e: IOException) {
+            Log.w(TAG, "Failed to canonicalize expected nativeLibraryDir: ${e.message}")
+            return null
+        }
+
+        if (intentLibDir.isNullOrBlank()) {
+            return expectedPath
+        }
+
+        return try {
+            val candidatePath = File(intentLibDir).canonicalPath
+            if (candidatePath == expectedPath) {
+                expectedPath
+            } else {
+                Log.w(TAG, "Rejected untrusted NATIVE_LIB_DIR extra")
+                expectedPath
+            }
+        } catch (e: IOException) {
+            Log.w(TAG, "Failed to canonicalize NATIVE_LIB_DIR extra: ${e.message}")
+            expectedPath
+        }
+    }
+
+    private fun resolveTrustedSandboxDumpDir(intentDumpDir: String?): String? {
+        if (intentDumpDir.isNullOrBlank() || intentDumpDir.contains('\u0000')) {
+            return null
+        }
+
+        val candidatePath = try {
+            File(intentDumpDir).canonicalPath
+        } catch (e: IOException) {
+            Log.w(TAG, "Failed to canonicalize SANDBOX_DUMPS_DIR extra: ${e.message}")
+            return null
+        }
+
+        val trustedPaths = buildSet {
+            runCatching { File(filesDir, "dumps").canonicalPath }.getOrNull()?.let(::add)
+            runCatching { getExternalFilesDir("dumps")?.canonicalPath }.getOrNull()?.let(::add)
+        }
+        if (candidatePath in trustedPaths) {
+            return candidatePath
+        }
+
+        val multiUserExternalPattern =
+            Regex("^/storage/emulated/[0-9]+/Android/data/${Regex.escape(packageName)}/files/dumps$")
+        if (multiUserExternalPattern.matches(candidatePath)) {
+            return candidatePath
+        }
+
+        Log.w(TAG, "Rejected untrusted SANDBOX_DUMPS_DIR extra")
+        return null
     }
 }

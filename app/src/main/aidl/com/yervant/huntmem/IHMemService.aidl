@@ -65,6 +65,17 @@ interface IHMemService {
 
     boolean nativeIsAddressFrozen(int pid, long address);
 
+    /** Returns true if target PID exists via zero-FD kill(pid, 0) in UID 0 daemon. */
+    boolean nativeIsProcessAlive(int pid);
+
+    /**
+     * Batch reads typed values and freeze flags in a single Binder IPC transaction.
+     * Request (LE):  [u32 count] + count * ([u64 addr], [u8 typeCode])
+     * Response (LE): [u8 status (0=ok, 1=process_dead)] + [u32 count] +
+     *                count * ([u8 flags (bit0=read_ok, bit1=frozen)], [u8 valLen], [utf8 valBytes])
+     */
+    byte[] nativeBatchReadWithFreezeBinary(int pid, in byte[] payload);
+
     String nativeRunLuaScript(int pid, String script, ILuaUiCallback callback);
 
     void nativeCancelLuaScript();

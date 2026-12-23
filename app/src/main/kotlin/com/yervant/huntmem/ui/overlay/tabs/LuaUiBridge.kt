@@ -21,7 +21,11 @@
 package com.yervant.huntmem.ui.overlay.tabs
 
 import android.graphics.Paint
-import androidx.annotation.Keep
+import android.os.Binder
+import android.os.IBinder
+import android.os.Parcel
+import android.os.Process
+import android.util.Log
 import androidx.compose.ui.graphics.Color
 import com.yervant.huntmem.ILuaUiCallback
 import com.yervant.huntmem.ui.keyboard.KeyboardType
@@ -37,6 +41,7 @@ import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Data structures representing interactive UI components dynamically declared by Lua scripts.
@@ -280,19 +285,40 @@ sealed interface CanvasDrawCommand {
  */
 object LuaUiBridge {
 
+    private const val TAG = "LuaUiBridge"
+    private const val ROOT_UID = 0
+
     private val _dynamicMenu = MutableStateFlow<LuaDynamicMenu?>(null)
     val dynamicMenu = _dynamicMenu.asStateFlow()
 
     private val _activeDialog = MutableStateFlow<LuaDialog?>(null)
     val activeDialog = _activeDialog.asStateFlow()
 
-    private val _consoleLogs = MutableStateFlow<List<String>>(emptyList())
+    data class ConsoleLogLine(
+        val id: Long,
+        val text: String
+    )
+
+    private const val MAX_CONSOLE_LINES = 2000
+    private const val CONSOLE_TRIM_COUNT = 500
+
+    private val consoleLock = Any()
+    private val consoleRing = ArrayDeque<ConsoleLogLine>(256)
+    private var nextLogId = 0L
+
+    private val _consoleLogs = MutableStateFlow<List<ConsoleLogLine>>(emptyList())
     val consoleLogs = _consoleLogs.asStateFlow()
 
     private val _isScriptRunning = MutableStateFlow(false)
     val isScriptRunning = _isScriptRunning.asStateFlow()
 
-    private val _toastMessage = MutableStateFlow<String?>(null)
+    data class PendingToast(
+        val id: Long,
+        val message: String
+    )
+
+    private val nextToastId = AtomicLong(0L)
+    private val _toastMessage = MutableStateFlow<PendingToast?>(null)
     val toastMessage = _toastMessage.asStateFlow()
 
     private val _canvasCommands = MutableStateFlow<List<CanvasDrawCommand>>(emptyList())
@@ -326,6 +352,17 @@ object LuaUiBridge {
      * AIDL callback instance bridging cross-process root service calls into this UI bridge.
      */
     val aidlCallback = object : ILuaUiCallback.Stub() {
+        override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+            if (code in IBinder.FIRST_CALL_TRANSACTION..IBinder.LAST_CALL_TRANSACTION) {
+                val callingUid = Binder.getCallingUid()
+                if (callingUid == Process.myUid() || callingUid != ROOT_UID) {
+                    Log.w(TAG, "Blocked unauthorized callback transaction $code from uid=$callingUid")
+                    throw SecurityException("Access denied: unauthorized callback caller UID.")
+                }
+            }
+            return super.onTransact(code, data, reply, flags)
+        }
+
         override fun showAlert(title: String?, message: String?) {
             LuaUiBridge.showAlert(title ?: "Alert", message ?: "")
         }
@@ -421,15 +458,17 @@ object LuaUiBridge {
     }
 
     /**
-     * Appends a log line to the reactive console buffer, capping maximum retained lines.
+     * Appends a log line to the bounded ring buffer with O(1) amortized eviction.
      */
     fun postLog(line: String) {
-        _consoleLogs.update { current ->
-            if (current.size > 2000) {
-                current.drop(500) + line
-            } else {
-                current + line
+        synchronized(consoleLock) {
+            if (consoleRing.size >= MAX_CONSOLE_LINES) {
+                repeat(CONSOLE_TRIM_COUNT) {
+                    consoleRing.removeFirstOrNull()
+                }
             }
+            consoleRing.addLast(ConsoleLogLine(nextLogId++, line))
+            _consoleLogs.value = ArrayList(consoleRing)
         }
     }
 
@@ -437,14 +476,17 @@ object LuaUiBridge {
      * Clears all recorded console logs.
      */
     fun clearLogs() {
-        _consoleLogs.value = emptyList()
+        synchronized(consoleLock) {
+            consoleRing.clear()
+            _consoleLogs.value = emptyList()
+        }
     }
 
     /**
-     * Dismisses the active toast notification.
+     * Acknowledges and clears the toast matching [id] so an older timer cannot dismiss newer toasts.
      */
-    fun dismissToast() {
-        _toastMessage.value = null
+    fun dismissToast(id: Long) {
+        _toastMessage.update { current -> current.takeUnless { it?.id == id } }
     }
 
     // --- Dynamic Menu Management ---
@@ -455,7 +497,6 @@ object LuaUiBridge {
      * @param menuJson JSON data with title and array of item objects.
      */
     @JvmStatic
-    @Keep
     fun setDynamicMenu(menuJson: String) {
         try {
             val root = JSONObject(menuJson)
@@ -503,7 +544,6 @@ object LuaUiBridge {
      * Clears the current active dynamic menu and resets registered listeners.
      */
     @JvmStatic
-    @Keep
     fun clearDynamicMenu() {
         _dynamicMenu.value = null
         menuListeners.clear()
@@ -591,6 +631,7 @@ object LuaUiBridge {
         clearDynamicMenu()
         canvasClear()
         menuEventQueue.clear()
+        _toastMessage.value = null
     }
 
     private fun completeDialogAsCancelled(dialog: LuaDialog) {
@@ -629,7 +670,10 @@ object LuaUiBridge {
             runBlocking {
                 deferred.await()
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            if (t is InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
             cancelledValue
         } finally {
             _activeDialog.compareAndSet(dialog, null)
@@ -643,7 +687,6 @@ object LuaUiBridge {
      * @param message Message content.
      */
     @JvmStatic
-    @Keep
     fun showAlert(title: String, message: String) {
         val deferred = CompletableDeferred<Unit>()
         val dialog = LuaDialog.Alert(title, message, deferred)
@@ -656,9 +699,11 @@ object LuaUiBridge {
      * @param message Toast message text.
      */
     @JvmStatic
-    @Keep
     fun showToast(message: String) {
-        _toastMessage.value = message
+        _toastMessage.value = PendingToast(
+            id = nextToastId.incrementAndGet(),
+            message = message
+        )
     }
 
     /**
@@ -670,7 +715,6 @@ object LuaUiBridge {
      * @return User-entered string, or null if dismissed or cancelled.
      */
     @JvmStatic
-    @Keep
     fun showPrompt(title: String, defaultValue: String, keyboardTypeStr: String): String? {
         val deferred = CompletableDeferred<String?>()
         val kbType = when (keyboardTypeStr.lowercase()) {
@@ -690,7 +734,6 @@ object LuaUiBridge {
      * @return 1-based index selected, or -1 if dismissed or cancelled.
      */
     @JvmStatic
-    @Keep
     fun showChoice(title: String, itemsJson: String): Int {
         val deferred = CompletableDeferred<Int?>()
         val items = mutableListOf<String>()
@@ -717,7 +760,6 @@ object LuaUiBridge {
      * @return JSON array string of booleans, or "[]" if dismissed or cancelled.
      */
     @JvmStatic
-    @Keep
     fun showMultiChoice(title: String, itemsJson: String, preselectedJson: String): String {
         val deferred = CompletableDeferred<List<Boolean>?>()
         val items = mutableListOf<String>()
@@ -765,7 +807,6 @@ object LuaUiBridge {
      * @param data Binary packet conforming to the canvas binary protocol.
      */
     @JvmStatic
-    @Keep
     fun canvasDrawBinary(data: ByteArray) {
         if (data.size < 3) return
         try {
@@ -790,9 +831,9 @@ object LuaUiBridge {
                         }
                         val textLen = buffer.short.toInt() and 0xFFFF
                         val text = if (textLen > 0 && buffer.remaining() >= textLen) {
-                            val textBytes = ByteArray(textLen)
-                            buffer.get(textBytes)
-                            String(textBytes, StandardCharsets.UTF_8)
+                            val start = buffer.position()
+                            buffer.position(start + textLen)
+                            String(data, start, textLen, StandardCharsets.UTF_8)
                         } else {
                             ""
                         }
@@ -867,7 +908,12 @@ object LuaUiBridge {
             }
 
             when (mode) {
-                CANVAS_MODE_APPEND -> _canvasCommands.update { current -> current + list }
+                CANVAS_MODE_APPEND -> _canvasCommands.update { current ->
+                    ArrayList<CanvasDrawCommand>(current.size + list.size).apply {
+                        addAll(current)
+                        addAll(list)
+                    }
+                }
                 CANVAS_MODE_REPLACE -> _canvasCommands.value = list
                 else -> _canvasCommands.value = list
             }
@@ -880,7 +926,6 @@ object LuaUiBridge {
      * Clears all active Canvas drawing commands.
      */
     @JvmStatic
-    @Keep
     fun canvasClear() {
         _canvasCommands.value = emptyList()
     }
@@ -889,7 +934,6 @@ object LuaUiBridge {
      * Toggles whether the hardware-accelerated Canvas overlay is rendered.
      */
     @JvmStatic
-    @Keep
     fun canvasSetVisible(visible: Boolean) {
         _isCanvasVisible.value = visible
     }
@@ -898,7 +942,6 @@ object LuaUiBridge {
      * Returns screen width and height packed into a single 64-bit long: (width << 32) | height.
      */
     @JvmStatic
-    @Keep
     fun getScreenDimensions(): Long {
         val w = _screenWidth.value.toLong() and 0xFFFFFFFFL
         val h = _screenHeight.value.toLong() and 0xFFFFFFFFL

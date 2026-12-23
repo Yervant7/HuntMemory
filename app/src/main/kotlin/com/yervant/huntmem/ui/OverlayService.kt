@@ -63,7 +63,9 @@ import com.yervant.huntmem.ui.overlay.tabs.AddressTableRepository
 import com.yervant.huntmem.ui.overlay.tabs.LuaScriptRunner
 import com.yervant.huntmem.ui.overlay.tabs.LuaUiBridge
 import com.yervant.huntmem.ui.overlay.tabs.MemoryScanRepository
+import com.yervant.huntmem.ui.overlay.tabs.MemoryScanRunner
 import com.yervant.huntmem.ui.overlay.tabs.ProcessViewModel
+import com.yervant.huntmem.ui.overlay.tabs.ensureInitialTab
 import com.yervant.huntmem.ui.theme.HuntMemTheme
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -141,6 +143,7 @@ class OverlayService : LifecycleService(), ViewModelStoreOwner, SavedStateRegist
     }
 
     private lateinit var luaScriptRunner: LuaScriptRunner
+    private lateinit var memoryScanRunner: MemoryScanRunner
 
     private val _uiState = MutableStateFlow(OverlayUiState())
     val uiState = _uiState.asStateFlow()
@@ -151,10 +154,12 @@ class OverlayService : LifecycleService(), ViewModelStoreOwner, SavedStateRegist
         super.onCreate()
 
         luaScriptRunner = LuaScriptRunner(lifecycleScope)
+        memoryScanRunner = MemoryScanRunner(lifecycleScope)
         LuaUiBridge.setDialogsEnabled(true)
 
         val savedOpacity = OverlayPreferences.load(this)
         _uiState.update { it.copy(opacity = savedOpacity) }
+        ensureInitialTab(applicationContext)
 
         // Immediate foreground promotion to fulfill Android 14+ / HyperOS background limits
         setupNotification()
@@ -278,6 +283,7 @@ class OverlayService : LifecycleService(), ViewModelStoreOwner, SavedStateRegist
                     uiState = currentUiState,
                     viewModel = processViewModel,
                     luaScriptRunner = luaScriptRunner,
+                    memoryScanRunner = memoryScanRunner,
                     context = applicationContext,
                     dialogCallback = this@OverlayService,
                     onToggleMenu = ::toggleMenu,
@@ -569,8 +575,11 @@ class OverlayService : LifecycleService(), ViewModelStoreOwner, SavedStateRegist
         if (::luaScriptRunner.isInitialized) {
             luaScriptRunner.shutdown()
         }
-        MemoryScanRepository.onOverlayDestroyed(lifecycleScope)
-        AddressTableRepository.onOverlayDestroyed(lifecycleScope)
+        if (::memoryScanRunner.isInitialized) {
+            memoryScanRunner.shutdown()
+        }
+        MemoryScanRepository.onOverlayDestroyed()
+        AddressTableRepository.onOverlayDestroyed()
         LuaUiBridge.onOverlayDestroyed()
         super.onDestroy()
         _isServiceRunning.value = false

@@ -150,9 +150,7 @@ fun LuaScriptTab(
     val attachedPid by AttachedProcessRepository.attachedProcessPid.collectAsState()
     val isRunning by LuaUiBridge.isScriptRunning.collectAsState()
     val dynamicMenu by LuaUiBridge.dynamicMenu.collectAsState()
-    val logs by LuaUiBridge.consoleLogs.collectAsState()
 
-    val userScripts by LuaScriptRepository.userScripts.collectAsState()
     val activeScript by LuaScriptRepository.activeScript.collectAsState()
 
     val coroutineScope = rememberCoroutineScope()
@@ -165,7 +163,7 @@ fun LuaScriptTab(
 
     // Load scripts when tab initializes
     LaunchedEffect(Unit) {
-        LuaScriptRepository.loadAllScripts(context)
+        LuaScriptRepository.loadAllScripts(context.applicationContext)
     }
 
     // Automatically sync scriptCode when activeScript changes (e.g. from picker or selection)
@@ -639,7 +637,7 @@ fun LuaScriptTab(
                     }
                 )
                 1 -> DynamicMenuView(menu = dynamicMenu)
-                2 -> ConsoleOutputView(logs = logs, onClear = { LuaUiBridge.clearLogs() })
+                2 -> ConsoleOutputView(onClear = { LuaUiBridge.clearLogs() })
             }
         }
     }
@@ -647,7 +645,6 @@ fun LuaScriptTab(
     // --- Script Selection & Management Dialog ---
     if (showScriptSelectionDialog) {
         LuaScriptSelectionDialog(
-            userScripts = userScripts,
             presets = LuaScriptRepository.getPresets(),
             activeScript = activeScript,
             onSelectScript = { selectedItem ->
@@ -681,7 +678,7 @@ fun LuaScriptTab(
             initialName = activeScript?.name ?: "custom_script.lua",
             onConfirm = { name ->
                 coroutineScope.launch {
-                    val result = LuaScriptRepository.saveScript(context, name, scriptCode)
+                    val result = LuaScriptRepository.saveScript(context.applicationContext, name, scriptCode)
                     result.onSuccess { item ->
                         val msg = context.getString(R.string.lua_script_save_success, item.name)
                         LuaUiBridge.postLog("[Script] $msg")
@@ -728,7 +725,7 @@ fun LuaScriptTab(
                     Button(
                         onClick = {
                             coroutineScope.launch {
-                                LuaScriptRepository.deleteScript(context, script.id)
+                                LuaScriptRepository.deleteScript(context.applicationContext, script.id)
                                 val msg = context.getString(R.string.lua_script_delete_success, script.name)
                                 LuaUiBridge.postLog("[Script] $msg")
                                 LuaUiBridge.showToast(msg)
@@ -754,7 +751,6 @@ fun LuaScriptTab(
  */
 @Composable
 private fun LuaScriptSelectionDialog(
-    userScripts: List<LuaScriptItem>,
     presets: List<LuaScriptItem>,
     activeScript: LuaScriptItem?,
     onSelectScript: (LuaScriptItem) -> Unit,
@@ -764,6 +760,7 @@ private fun LuaScriptSelectionDialog(
     onDeleteScript: (LuaScriptItem) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val userScripts by LuaScriptRepository.userScripts.collectAsState()
     var searchQuery by remember { mutableStateOf("") }
     var selectedFilterIndex by remember { mutableIntStateOf(0) } // 0: All, 1: Imported, 2: Templates
 
@@ -1156,8 +1153,9 @@ private fun ScriptEditorView(
     val verticalScrollState = rememberScrollState()
     val horizontalScrollState = rememberScrollState()
 
-    val lines = remember(script) { if (script.isEmpty()) listOf("") else script.lines() }
-    val lineCount = lines.size
+    val lineCount = remember(script) {
+        if (script.isEmpty()) 1 else script.count { it == '\n' } + 1
+    }
     val charCount = script.length
     val lineNumbersText = remember(lineCount) { (1..lineCount).joinToString("\n") }
 
@@ -1535,7 +1533,7 @@ private fun DynamicMenuView(menu: LuaDynamicMenu?) {
             )
         }
 
-        items(menu.items) { item ->
+        items(menu.items, contentType = { it::class }) { item ->
             when (item) {
                 is LuaMenuItem.Button -> {
                     Button(
@@ -1644,9 +1642,9 @@ private fun DynamicMenuView(menu: LuaDynamicMenu?) {
  */
 @Composable
 private fun ConsoleOutputView(
-    logs: List<String>,
     onClear: () -> Unit
 ) {
+    val logs by LuaUiBridge.consoleLogs.collectAsState()
     val listState = rememberLazyListState()
 
     LaunchedEffect(logs.size) {
@@ -1709,7 +1707,8 @@ private fun ConsoleOutputView(
                         .padding(6.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
-                    items(logs) { line ->
+                    items(logs, key = { it.id }) { entry ->
+                        val line = entry.text
                         Text(
                             text = line,
                             fontSize = 10.sp,

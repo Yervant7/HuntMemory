@@ -28,9 +28,13 @@ import android.os.IBinder
 import android.util.Log
 import com.topjohnwu.superuser.ipc.RootService
 import com.yervant.huntmem.IHMemService
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -42,7 +46,15 @@ import java.io.File
 object HMemServiceConnection : ServiceConnection {
     private const val TAG = "HMemServiceConnection"
 
-    private val connectionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+        Log.e(TAG, "Unhandled error in connectionScope: ${throwable.message}", throwable)
+    }
+
+    private val connectionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
+    private val stateLock = Any()
+    private val scanModeChannel = Channel<Int>(Channel.CONFLATED)
+    private var modeSyncJob: Job? = null
+    private var reconnectJob: Job? = null
 
     @Volatile
     private var appContext: Context? = null
@@ -60,38 +72,98 @@ object HMemServiceConnection : ServiceConnection {
     fun bind(context: Context, force: Boolean = false) {
         val appCtx = context.applicationContext
         appContext = appCtx
-        if (!force && (service != null || binding)) return
-        binding = true
-        Log.i(TAG, "Binding to HMemService (force=$force)...")
-        val sandboxDumpsDir = (appCtx.getExternalFilesDir("dumps") ?: File(appCtx.filesDir, "dumps")).absolutePath
-        val intent = Intent(appCtx, HMemService::class.java).apply {
-            putExtra("NATIVE_LIB_DIR", appCtx.applicationInfo.nativeLibraryDir)
-            putExtra("PACKAGE_NAME", appCtx.packageName)
-            putExtra("SANDBOX_DUMPS_DIR", sandboxDumpsDir)
+        synchronized(stateLock) {
+            if (!force && (service != null || binding)) return
+            reconnectJob?.cancel()
+            reconnectJob = null
+            binding = true
         }
-        try {
-            RootService.bind(intent, this)
-        } catch (e: Throwable) {
-            Log.e(TAG, "RootService.bind failed: ${e.message}", e)
-            binding = false
+        Log.i(TAG, "Binding to HMemService (force=$force)...")
+        connectionScope.launch {
+            val sandboxDumpsDir = (appCtx.getExternalFilesDir("dumps") ?: File(appCtx.filesDir, "dumps")).absolutePath
+            val intent = Intent(appCtx, HMemService::class.java).apply {
+                putExtra("NATIVE_LIB_DIR", appCtx.applicationInfo.nativeLibraryDir)
+                putExtra("PACKAGE_NAME", appCtx.packageName)
+                putExtra("SANDBOX_DUMPS_DIR", sandboxDumpsDir)
+            }
+            withContext(Dispatchers.Main) {
+                try {
+                    RootService.bind(intent, this@HMemServiceConnection)
+                } catch (e: Throwable) {
+                    Log.e(TAG, "RootService.bind failed: ${e.message}", e)
+                    synchronized(stateLock) {
+                        binding = false
+                    }
+                }
+            }
         }
     }
 
+    private fun ensureModeSyncWorker() {
+        synchronized(stateLock) {
+            if (modeSyncJob?.isActive == true) return
+            modeSyncJob = connectionScope.launch {
+                for (modeCode in scanModeChannel) {
+                    try {
+                        NativeBridge.setScanEngineMode(modeCode)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "Failed to sync scan engine mode ($modeCode): ${t.message}")
+                    }
+                }
+            }
+        }
+    }
+
+    /** Queues scan engine mode changes for serialized Binder IPC delivery on the connection IO scope. */
+    fun syncScanEngineMode(modeCode: Int) {
+        scanModeChannel.trySend(modeCode)
+        ensureModeSyncWorker()
+    }
+
+    /**
+     * Dispatches best-effort cleanup IPC to the root daemon on the process-scoped connection scope
+     * so teardown outlives a destroyed `LifecycleService` without attaching `NonCancellable` jobs.
+     */
+    fun dispatchTeardown(label: String, block: suspend () -> Unit): Job =
+        connectionScope.launch {
+            try {
+                block()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.w(TAG, "Teardown '$label' failed: ${t.message}")
+            }
+        }
+
     override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-        service = IHMemService.Stub.asInterface(binder)
-        binding = false
+        synchronized(stateLock) {
+            reconnectJob?.cancel()
+            reconnectJob = null
+            service = IHMemService.Stub.asInterface(binder)
+            binding = false
+        }
         NativeBridge.invalidateHmkpmCache()
         _isConnected.value = true
         Log.i(TAG, "Root HMemService connected successfully!")
+        syncScanEngineMode(MemoryEngine.globalScanEngineMode.code)
         connectionScope.launch {
-            NativeBridge.setScanEngineMode(MemoryEngine.globalScanEngineMode.code)
-            NativeBridge.getHmkpmVersionInfo(forceRefresh = true)
+            try {
+                NativeBridge.getHmkpmVersionInfo(forceRefresh = true)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Log.w(TAG, "Initial HMKPM version refresh failed: ${t.message}")
+            }
         }
     }
 
     override fun onServiceDisconnected(name: ComponentName?) {
-        service = null
-        binding = false
+        synchronized(stateLock) {
+            service = null
+            binding = false
+        }
         NativeBridge.invalidateHmkpmCache()
         _isConnected.value = false
         Log.w(TAG, "Root HMemService disconnected.")
@@ -99,8 +171,10 @@ object HMemServiceConnection : ServiceConnection {
     }
 
     override fun onBindingDied(name: ComponentName?) {
-        service = null
-        binding = false
+        synchronized(stateLock) {
+            service = null
+            binding = false
+        }
         NativeBridge.invalidateHmkpmCache()
         _isConnected.value = false
         Log.w(TAG, "Root HMemService binding died.")
@@ -108,8 +182,12 @@ object HMemServiceConnection : ServiceConnection {
     }
 
     override fun onNullBinding(name: ComponentName?) {
-        service = null
-        binding = false
+        synchronized(stateLock) {
+            reconnectJob?.cancel()
+            reconnectJob = null
+            service = null
+            binding = false
+        }
         NativeBridge.invalidateHmkpmCache()
         _isConnected.value = false
         Log.w(TAG, "Root HMemService null binding.")
@@ -117,11 +195,15 @@ object HMemServiceConnection : ServiceConnection {
 
     private fun scheduleReconnect() {
         val ctx = appContext ?: return
-        connectionScope.launch {
-            delay(500L)
-            if (service == null && !binding) {
-                withContext(Dispatchers.Main) {
-                    bind(ctx, force = false)
+        synchronized(stateLock) {
+            reconnectJob?.cancel()
+            reconnectJob = connectionScope.launch {
+                delay(500L)
+                val shouldBind = synchronized(stateLock) { service == null && !binding }
+                if (shouldBind) {
+                    withContext(Dispatchers.Main) {
+                        bind(ctx, force = false)
+                    }
                 }
             }
         }

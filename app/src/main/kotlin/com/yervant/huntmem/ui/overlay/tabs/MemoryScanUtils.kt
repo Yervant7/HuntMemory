@@ -268,6 +268,7 @@ suspend fun onNextScanClicked(
     onBeforeScanStart: () -> Unit,
     onScanDone: () -> Unit,
     onScanError: (e: Exception) -> Unit,
+    onScanFinished: () -> Unit = {},
     tabState: TabState
 ) {
     val previousInputVal = tabState.scanInputVal.value
@@ -388,5 +389,7 @@ suspend fun onNextScanClicked(
         throw ce
     } catch (e: Exception) {
         onScanError(e)
+    } finally {
+        onScanFinished()
     }
 }

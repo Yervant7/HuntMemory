@@ -20,6 +20,7 @@
 
 package com.yervant.huntmem.ui.overlay.tabs
 
+import android.graphics.drawable.Drawable
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -53,6 +54,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -77,9 +79,16 @@ fun ProcessScreen(
     modifier: Modifier = Modifier,
     viewModel: ProcessViewModel
 ) {
+    DisposableEffect(viewModel) {
+        viewModel.setAutoRefreshActive(true)
+        onDispose {
+            viewModel.setAutoRefreshActive(false)
+        }
+    }
+
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
     val filterType by viewModel.filterType.collectAsStateWithLifecycle()
-    val filteredProcesses by viewModel.filteredProcesses.collectAsStateWithLifecycle(initialValue = emptyList())
+    val filteredProcesses by viewModel.filteredProcesses.collectAsStateWithLifecycle()
     val attachedPid by viewModel.attachedProcessPid.collectAsStateWithLifecycle()
     val counts by viewModel.processCounts.collectAsStateWithLifecycle()
 
@@ -101,6 +110,7 @@ fun ProcessScreen(
             AttachedProcessBanner(
                 attachedProcess = attachedProcess,
                 attachedPid = attachedPid,
+                getAppIcon = viewModel::getAppIcon,
                 onDetach = viewModel::onDetachRequest
             )
 
@@ -157,6 +167,7 @@ fun ProcessScreen(
                 ProcessList(
                     processes = filteredProcesses,
                     currentPid = attachedPid,
+                    getAppIcon = viewModel::getAppIcon,
                     onAttach = { item ->
                         viewModel.onAttachRequest(item.info)
                     }
@@ -170,9 +181,13 @@ fun ProcessScreen(
 private fun AttachedProcessBanner(
     attachedProcess: ProcessItemData?,
     attachedPid: Int?,
+    getAppIcon: (String) -> Drawable?,
     onDetach: () -> Unit
 ) {
     if (attachedPid != null) {
+        val attachedIcon = remember(attachedProcess?.info?.packageName, getAppIcon) {
+            attachedProcess?.info?.packageName?.let(getAppIcon)
+        }
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(8.dp),
@@ -193,9 +208,9 @@ private fun AttachedProcessBanner(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (attachedProcess?.info?.icon != null) {
+                    if (attachedIcon != null) {
                         AsyncImage(
-                            model = attachedProcess.info.icon,
+                            model = attachedIcon,
                             contentDescription = null,
                             placeholder = painterResource(id = R.drawable.ic_app),
                             error = painterResource(id = R.drawable.ic_app),
@@ -320,6 +335,7 @@ private fun SearchAndRefreshRow(
 private fun ProcessList(
     processes: List<ProcessItemData>,
     currentPid: Int?,
+    getAppIcon: (String) -> Drawable?,
     onAttach: (ProcessItemData) -> Unit
 ) {
     LazyColumn(
@@ -333,6 +349,7 @@ private fun ProcessList(
             ProcessListItem(
                 item = item,
                 isAttached = currentPid == item.info.pid.toIntOrNull(),
+                getAppIcon = getAppIcon,
                 onAttach = { onAttach(item) }
             )
         }
@@ -343,8 +360,12 @@ private fun ProcessList(
 private fun ProcessListItem(
     item: ProcessItemData,
     isAttached: Boolean,
+    getAppIcon: (String) -> Drawable?,
     onAttach: () -> Unit,
 ) {
+    val iconDrawable = remember(item.info.packageName, getAppIcon) {
+        getAppIcon(item.info.packageName)
+    }
     val formattedMemory = remember(item.info.memory) {
         "%.1f MB".format(item.info.memory.toLongOrNull()?.div(1024.0) ?: 0.0)
     }
@@ -384,7 +405,7 @@ private fun ProcessListItem(
             verticalAlignment = Alignment.CenterVertically
         ) {
             AsyncImage(
-                model = item.info.icon,
+                model = iconDrawable,
                 contentDescription = null,
                 placeholder = painterResource(id = R.drawable.ic_app),
                 error = painterResource(id = R.drawable.ic_app),
