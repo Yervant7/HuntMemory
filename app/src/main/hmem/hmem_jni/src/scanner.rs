@@ -32,7 +32,11 @@ pub enum ScanEngineMode {
 }
 
 static SCAN_ENGINE_MODE: AtomicU8 = AtomicU8::new(ScanEngineMode::RustNeon as u8);
+static KERNEL_SCAN_FLAGS: AtomicU8 = AtomicU8::new(0);
 static SCAN_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+const KERNEL_SCAN_FLAGS_ALLOWED: u8 =
+    kpm::HMKPM_SCAN_FLAG_SKIP_UNACCESSED | kpm::HMKPM_SCAN_FLAG_LOW_CONTENTION;
 
 /// Hard memory safety cap for `ScanOperator::Unknown` initial scans (~96 MiB at 24 B/match).
 pub const MAX_UNKNOWN_SCAN_MATCHES: usize = 4_000_000;
@@ -48,6 +52,37 @@ pub fn set_scan_engine_mode(mode: u8) {
 
 pub fn get_scan_engine_mode() -> u8 {
     SCAN_ENGINE_MODE.load(Ordering::Relaxed)
+}
+
+/// Stores opt-in HMKPM v3.3.0 in-kernel scan flags (`SKIP_UNACCESSED`, `LOW_CONTENTION`).
+pub fn set_kernel_scan_flags(flags: u8) {
+    KERNEL_SCAN_FLAGS.store(flags & KERNEL_SCAN_FLAGS_ALLOWED, Ordering::Relaxed);
+}
+
+/// Returns the currently configured opt-in HMKPM v3.3.0 in-kernel scan flags.
+pub fn get_kernel_scan_flags() -> u8 {
+    KERNEL_SCAN_FLAGS.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub(crate) fn effective_kernel_scan_flags() -> u8 {
+    let raw = get_kernel_scan_flags();
+    if raw != 0 && kpm::is_feature_supported(kpm::HMKPM_FEATURE_AF_FILTER) {
+        raw
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn effective_kernel_refine_flags() -> u8 {
+    if (get_kernel_scan_flags() & kpm::HMKPM_SCAN_FLAG_SKIP_UNACCESSED) != 0
+        && kpm::is_feature_supported(kpm::HMKPM_FEATURE_AF_FILTER)
+    {
+        kpm::HMKPM_REFINE_FLAG_SKIP_UNACCESSED
+    } else {
+        0
+    }
 }
 
 /// Signals any in-flight scan or filter operation to terminate cooperatively.
@@ -888,6 +923,7 @@ fn run_kernel_scan_batches(
 
     let step = vt.size();
     let max_per_call = kpm::HMKPM_MAX_SCAN_MATCHES;
+    let scan_flags = effective_kernel_scan_flags();
     let prepared_ranges = prepare_scan_ranges(regions);
     let mut all_matches = Vec::new();
 
@@ -905,7 +941,7 @@ fn run_kernel_scan_batches(
                     scan_type,
                     scan_op,
                     step as u8,
-                    0,
+                    scan_flags,
                     criteria,
                     None,
                     None,
@@ -930,7 +966,7 @@ fn run_kernel_scan_batches(
                     scan_type,
                     scan_op,
                     step as u8,
-                    0,
+                    scan_flags,
                     criteria,
                     batch,
                     max_per_call,
@@ -2687,6 +2723,7 @@ fn try_kernel_refine_matches(
     }
 
     let sorted_regions = build_sorted_region_index(&session.regions);
+    let refine_flags = effective_kernel_refine_flags();
     let mut updated_matches = Vec::with_capacity(session.matches.len().min(65536));
 
     let mut work = Vec::new();
@@ -2720,8 +2757,15 @@ fn try_kernel_refine_matches(
             if is_scan_cancelled() {
                 return Err("Scan cancelled".to_string());
             }
-            let matched =
-                kpm::scan_refine_values(pid, scan_type, refine_op, criteria, &mut candidates, 0)?;
+            let matched = kpm::scan_refine_values_with_flags(
+                pid,
+                scan_type,
+                refine_op,
+                refine_flags,
+                criteria,
+                &mut candidates,
+                0,
+            )?;
             updated_matches.reserve(matched);
             for pair in candidates {
                 let region_idx = find_region_idx(&sorted_regions, pair.va);
@@ -2739,8 +2783,15 @@ fn try_kernel_refine_matches(
                 }
                 work.clear();
                 work.extend_from_slice(chunk);
-                let matched =
-                    kpm::scan_refine_values(pid, scan_type, refine_op, criteria, &mut work, 0)?;
+                let matched = kpm::scan_refine_values_with_flags(
+                    pid,
+                    scan_type,
+                    refine_op,
+                    refine_flags,
+                    criteria,
+                    &mut work,
+                    0,
+                )?;
                 updated_matches.reserve(matched);
                 for &pair in &work {
                     let region_idx = find_region_idx(&sorted_regions, pair.va);
@@ -2796,6 +2847,7 @@ fn try_kernel_refine_range(
     }
 
     let sorted_regions = build_sorted_region_index(&session.regions);
+    let refine_flags = effective_kernel_refine_flags();
     let mut updated_matches = Vec::with_capacity(session.matches.len().min(65536));
 
     let mut work = Vec::new();
@@ -2820,10 +2872,11 @@ fn try_kernel_refine_range(
             if is_scan_cancelled() {
                 return Err("Scan cancelled".to_string());
             }
-            let matched = kpm::scan_refine_values(
+            let matched = kpm::scan_refine_values_with_flags(
                 pid,
                 scan_type,
                 kpm::HMKPM_REFINE_OP_RANGE,
+                refine_flags,
                 criteria,
                 &mut candidates,
                 0,
@@ -2845,10 +2898,11 @@ fn try_kernel_refine_range(
                 }
                 work.clear();
                 work.extend_from_slice(chunk);
-                let matched = kpm::scan_refine_values(
+                let matched = kpm::scan_refine_values_with_flags(
                     pid,
                     scan_type,
                     kpm::HMKPM_REFINE_OP_RANGE,
+                    refine_flags,
                     criteria,
                     &mut work,
                     0,
@@ -3643,5 +3697,18 @@ mod tests {
         set_scan_engine_mode(prev);
         assert!(res.is_err());
         assert!(res.unwrap_err().contains("Strict Kernel scan mode"));
+    }
+
+    #[test]
+    fn test_kernel_scan_flags_masking() {
+        let prev = get_kernel_scan_flags();
+        set_kernel_scan_flags(0xFF);
+        assert_eq!(
+            get_kernel_scan_flags(),
+            kpm::HMKPM_SCAN_FLAG_SKIP_UNACCESSED | kpm::HMKPM_SCAN_FLAG_LOW_CONTENTION
+        );
+        set_kernel_scan_flags(kpm::HMKPM_SCAN_FLAG_LOW_CONTENTION);
+        assert_eq!(get_kernel_scan_flags(), kpm::HMKPM_SCAN_FLAG_LOW_CONTENTION);
+        set_kernel_scan_flags(prev);
     }
 }

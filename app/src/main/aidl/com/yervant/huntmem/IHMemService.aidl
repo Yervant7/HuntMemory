@@ -114,6 +114,10 @@ interface IHMemService {
 
     int nativeGetScanEngineMode();
 
+    void nativeSetKernelScanFlags(int flags);
+
+    int nativeGetKernelScanFlags();
+
     void nativeCancelScan();
 
     boolean nativeSaveSessionCheckpoint(String sessionId);

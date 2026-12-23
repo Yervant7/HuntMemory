@@ -299,6 +299,8 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeGet
                 "supports_fsnotify_filter": (info.features & kpm::HMKPM_FEATURE_FSNOTIFY_FILTER) != 0,
                 "supports_enum_vmas": (info.features & kpm::HMKPM_FEATURE_ENUM_VMAS) != 0,
                 "supports_fsnotify_ctl": (info.features & kpm::HMKPM_FEATURE_FSNOTIFY_CTL) != 0,
+                "supports_af_filter": (info.features & kpm::HMKPM_FEATURE_AF_FILTER) != 0,
+                "supports_io_flags": (info.features & kpm::HMKPM_FEATURE_IO_FLAGS) != 0,
             })
             .to_string(),
             Err(e) => serde_json::json!({
@@ -2253,6 +2255,27 @@ pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeGet
     _class: JClass,
 ) -> jint {
     let res = catch_unwind(move || -> jint { scanner::get_scan_engine_mode() as jint });
+    res.unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeSetKernelScanFlags(
+    _env: EnvUnowned,
+    _class: JClass,
+    flags: jint,
+) {
+    let res = catch_unwind(move || {
+        scanner::set_kernel_scan_flags((flags & 0xFF) as u8);
+    });
+    let _ = res;
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_com_yervant_huntmem_backend_NativeBridge_nativeGetKernelScanFlags(
+    _env: EnvUnowned,
+    _class: JClass,
+) -> jint {
+    let res = catch_unwind(move || -> jint { scanner::get_kernel_scan_flags() as jint });
     res.unwrap_or(0)
 }
 

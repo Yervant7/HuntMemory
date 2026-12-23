@@ -290,4 +290,111 @@
     <string name="oem_compat_dialog_item_battery_title">3. 배터리 절약 제한 없음</string>
     <string name="oem_compat_dialog_item_battery_desc">연속적인 스캔을 위해 배터리 절약을 \"제한 없음\"으로 설정하세요.</string>
     <string name="oem_compat_dialog_dismiss">확인</string>
+
+    <!-- HMKPM v3.1.0 / v3.3.0 Telemetry & Fsnotify Control -->
+    <string name="hmkpm_dialog_feature_scan_ext">확장 스캔 (값 및 커서)</string>
+    <string name="hmkpm_dialog_feature_scan_refine">커널 내 스캔 정제</string>
+    <string name="hmkpm_dialog_feature_read_chain">커널 내 포인터 체인</string>
+    <string name="hmkpm_dialog_feature_enum_regions">하드웨어 영역 열거</string>
+    <string name="hmkpm_dialog_feature_enum_vmas">이름 지정 VMA 열거 (계층 2)</string>
+    <string name="hmkpm_dialog_feature_fsnotify">Procfs Fsnotify 필터</string>
+    <string name="hmkpm_dialog_feature_fsnotify_ctl">Procfs Fsnotify 제어</string>
+    <string name="hmkpm_dialog_feature_af_filter">PTE_AF 페이지 필터링</string>
+    <string name="hmkpm_dialog_feature_io_flags">I/O 요청 플래그 (SKIP_UNACCESSED)</string>
+    <string name="hmkpm_dialog_kernel_version">커널 버전</string>
+    <string name="hmkpm_dialog_mmu_geometry">MMU 구조</string>
+    <string name="hmkpm_dialog_sw_pan_mode">SW PAN 모드</string>
+    <string name="hmkpm_dialog_fsnotify_mode">Fsnotify 모드</string>
+    <string name="hmkpm_dialog_fsnotify_state_attached">연결됨</string>
+    <string name="hmkpm_dialog_fsnotify_state_standby">대기</string>
+    <string name="hmkpm_dialog_fsnotify_ctl_title">Procfs Fsnotify 제어</string>
+    <string name="hmkpm_dialog_fsnotify_mode_off">끄기</string>
+    <string name="hmkpm_dialog_fsnotify_mode_uids">호출자 UID</string>
+    <string name="hmkpm_dialog_fsnotify_mode_global">전역</string>
+    <string name="hmkpm_dialog_fsnotify_uids_label">허용된 UID (%1$d/%2$d)</string>
+    <string name="hmkpm_dialog_fsnotify_uids_empty">설정된 호출자 UID 없음</string>
+    <string name="hmkpm_dialog_fsnotify_uid_root">UID 0 (Root)</string>
+    <string name="hmkpm_dialog_fsnotify_uid_app">앱 UID (%1$d)</string>
+    <string name="hmkpm_dialog_fsnotify_clear">지우기</string>
+    <string name="hmkpm_dialog_fsnotify_select_apps">사용자 앱 선택…</string>
+    <string name="hmkpm_fsnotify_picker_title">호출자 앱 선택</string>
+    <string name="hmkpm_fsnotify_picker_subtitle">/proc fsnotify 허용 목록에 앱 UID 추가</string>
+    <string name="hmkpm_fsnotify_picker_search_placeholder">앱 이름, 패키지 또는 UID로 검색…</string>
+    <string name="hmkpm_fsnotify_picker_show_system">시스템 앱</string>
+    <string name="hmkpm_fsnotify_picker_limit_reached">최대 %1$d개의 호출자 UID에 도달했습니다</string>
+    <string name="hmkpm_fsnotify_picker_empty">일치하는 앱이 없습니다.</string>
+    <string name="hmkpm_fsnotify_picker_apply">적용 (%1$d)</string>
+    <string name="hmkpm_fsnotify_remove_uid_cd">UID 제거</string>
+
+    <!-- Guided Process Banner -->
+    <string name="no_process_banner_title">연결된 대상 프로세스 없음</string>
+    <string name="no_process_banner_desc">메모리를 스캔하거나 편집하기 전에 프로세스 탭에서 실행 중인 앱을 선택하세요.</string>
+    <string name="no_process_banner_action">프로세스 선택</string>
+
+    <!-- Operator Explanations & Smart Input -->
+    <string name="memory_menu_value_not_required_placeholder">이 연산자는 값 입력이 필요하지 않습니다</string>
+    <string name="memory_menu_op_hint_equal">입력값과 같은 주소와 일치합니다</string>
+    <string name="memory_menu_op_hint_not_equal">입력값과 다른 주소와 일치합니다</string>
+    <string name="memory_menu_op_hint_greater">입력값보다 큰 주소와 일치합니다</string>
+    <string name="memory_menu_op_hint_less">입력값보다 작은 주소와 일치합니다</string>
+    <string name="memory_menu_op_hint_greater_equal">입력값 이상인 주소와 일치합니다</string>
+    <string name="memory_menu_op_hint_less_equal">입력값 이하인 주소와 일치합니다</string>
+    <string name="memory_menu_op_hint_unknown">다음 정제에서 변화를 비교하도록 모든 상주 주소를 기록합니다 (값 불필요)</string>
+    <string name="memory_menu_op_hint_increased">이전 스캔 이후 값이 증가한 주소를 유지합니다 (값 불필요)</string>
+    <string name="memory_menu_op_hint_decreased">이전 스캔 이후 값이 감소한 주소를 유지합니다 (값 불필요)</string>
+    <string name="memory_menu_op_hint_changed">이전 스캔 이후 값이 변경된 주소를 유지합니다 (값 불필요)</string>
+    <string name="memory_menu_op_hint_unchanged">값이 동일하게 유지된 주소를 유지합니다 (값 불필요)</string>
+    <string name="memory_menu_op_hint_increased_by">입력한 차이만큼 정확히 증가한 주소를 유지합니다</string>
+    <string name="memory_menu_op_hint_decreased_by">입력한 차이만큼 정확히 감소한 주소를 유지합니다</string>
+
+    <!-- Checkpoints, Undo, Copy to Tab, Multi-Select & Pagination -->
+    <string name="memory_menu_save_checkpoint_button">상태 저장</string>
+    <string name="memory_menu_checkpoint_saved_button">저장됨 ✓</string>
+    <string name="memory_menu_checkpoint_saved_snackbar">검색 체크포인트가 저장되었습니다. 실행 취소로 돌아갈 수 있습니다.</string>
+    <string name="memory_menu_undo_button">실행 취소</string>
+    <string name="memory_menu_undo_button_with_count">실행 취소 (%1$d)</string>
+    <string name="memory_menu_undo_restored_snackbar">이전 정제 상태로 복원되었습니다 (%1$d개 일치)</string>
+    <string name="memory_menu_copy_to_tab_button">탭으로</string>
+    <string name="memory_menu_copy_to_tab_dialog_title">결과를 검색 탭으로 복사</string>
+    <string name="memory_menu_copy_to_tab_dialog_desc_all">병렬 정제를 테스트하기 위해 현재 %1$d개 결과를 다른 탭으로 복제합니다.</string>
+    <string name="memory_menu_copy_to_tab_dialog_desc_items">선택한 %1$d개 결과를 새 탭이나 기존 탭으로 복사합니다.</string>
+    <string name="memory_menu_copy_to_new_tab_option">+ 새 검색 탭</string>
+    <string name="memory_menu_copy_to_new_tab_subtitle">이 결과로 독립된 새 검색 탭을 만듭니다</string>
+    <string name="memory_menu_copy_to_existing_tab_option">%1$s (%2$d개 일치)</string>
+    <string name="memory_menu_copy_to_existing_tab_subtitle">기존 주소를 중복하지 않고 이 탭에 병합합니다</string>
+    <string name="memory_menu_copied_to_tab_snackbar">결과를 %1$s에 복사했습니다</string>
+    <string name="memory_menu_copy_item_to_tab_cd">결과를 다른 검색 탭으로 복사</string>
+    <string name="memory_menu_select_mode_button">선택</string>
+    <string name="memory_menu_select_mode_cancel">완료</string>
+    <string name="memory_menu_select_all_visible">전체</string>
+    <string name="memory_menu_selected_count_label">%1$d개 선택됨</string>
+    <string name="memory_menu_send_selected_to_editor">편집기로</string>
+    <string name="memory_menu_added_selected_to_address_table_snackbar">선택한 %1$d개 항목을 주소 테이블에 추가했습니다.</string>
+    <string name="memory_menu_load_more_button">더 보기 (+%1$d) • %2$d / %3$d 표시 중</string>
+    <string name="memory_menu_step_badge">단계 %1$d</string>
+    <string name="memory_menu_checkpoints_badge">%1$d개 저장됨</string>
+    <string name="memory_menu_previous_value_badge">이전: %1$s</string>
+
+    <!-- Friendly Scan Errors & Editor Ergonomics -->
+    <string name="memory_menu_friendly_error_empty_input">선택한 연산자에 맞는 검색값을 입력하거나 상대/알 수 없음 연산자를 선택하세요.</string>
+    <string name="memory_menu_friendly_error_invalid_number">값 \"%1$s\"은(는) 선택한 데이터 유형 (%2$s)에 유효하지 않습니다. 구문 예시는 (?) 아이콘을 탭하세요.</string>
+    <string name="memory_menu_friendly_error_scan_failed">메모리 스캔을 완료할 수 없습니다. 대상 프로세스가 실행 중이고 HMKPM이 활성 상태인지 확인하세요.</string>
+    <string name="memory_menu_friendly_error_no_process">연결된 대상 프로세스가 없습니다. 먼저 프로세스 탭에서 앱을 선택하세요.</string>
+    <string name="memory_menu_friendly_error_process_stopped">연결된 프로세스가 더 이상 실행 중이 아닙니다. 프로세스 탭에서 다시 연결하세요.</string>
+    <string name="memory_menu_friendly_error_hmkpm_unavailable">HMKPM 커널 모듈을 사용할 수 없거나 응답하지 않습니다.</string>
+    <string name="memory_menu_friendly_error_goto_failed">주소 식 \"%1$s\"을(를) 해석할 수 없습니다. 16진 주소, 모듈 이름 또는 포인터 구문을 확인하세요.</string>
+    <string name="address_table_header_actions">작업</string>
+    <string name="address_table_edit_hint">행이나 값을 탭하여 편집</string>
+    <string name="address_table_delete_item_cd">주소 삭제</string>
+
+    <!-- Bundled HMKPM Module Export & Kernel Scan Flags -->
+    <string name="hmkpm_export_card_title">HMKPM 모듈 (v%1$s)</string>
+    <string name="hmkpm_export_card_missing_desc">KernelPatch, APatch 또는 KPM-Manager 설치를 위해 포함된 v%1$s .kpm 모듈을 내부 저장소로 내보냅니다.</string>
+    <string name="hmkpm_export_card_mismatch_desc">HMKPM v%1$s에 고정되어 있습니다. 네이티브 엔진 ABI와 일치하도록 포함된 .kpm 모듈을 내보내고 로드하세요.</string>
+    <string name="hmkpm_export_card_ready_desc">포함된 HMKPM v%1$s 모듈이 준비되었습니다. 재설치가 필요한 경우 사본을 내보낼 수 있습니다.</string>
+    <string name="hmkpm_export_button">.kpm 내보내기</string>
+    <string name="hmkpm_export_success">%1$s을(를) 내부 저장소로 내보냈습니다.</string>
+    <string name="hmkpm_export_error">.kpm 모듈 내보내기 실패: %1$s</string>
+    <string name="hunt_settings_kernel_low_contention">저경합 잠금</string>
+    <string name="hunt_settings_kernel_skip_unaccessed">미접근 페이지 건너뛰기 (PTE_AF)</string>
 </resources>

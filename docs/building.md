@@ -10,9 +10,9 @@ Ensure your development environment meets the following specifications:
 
 ### Android Toolchain
 - **Android SDK**: `compileSdk = 37`, `minSdk = 29` (Android 10+), `targetSdk = 37`
-- **Android NDK**: Version `29.0.14206865`
+- **Android NDK**: Version `30.0.16248370`
 - **Java Development Kit**: JDK 21 LTS (Oracle OpenJDK or Eclipse Temurin)
-- **Gradle**: 9.x (managed via `./gradlew`)
+- **Gradle**: `9.9.4` (managed via `./gradlew`)
 
 ### Rust Toolchain
 - **Rust Edition**: 2024 (rustc 1.90+)
@@ -45,7 +45,7 @@ cargo install cargo-ndk
 Set your Android SDK and NDK paths in `local.properties` in the project root:
 ```properties
 sdk.dir=C:\\Users\\<username>\\AppData\\Local\\Android\\Sdk
-ndk.dir=C:\\Users\\<username>\\AppData\\Local\\Android\\Sdk\\ndk\\29.0.14206865
+ndk.dir=C:\\Users\\<username>\\AppData\\Local\\Android\\Sdk\\ndk\\30.0.16248370
 ```
 
 ---
@@ -98,10 +98,17 @@ To copy the binary into the Android project's `jniLibs` directory:
 | :--- | :--- |
 | `.\gradlew fmtRust` | Formats the Rust codebase using `cargo fmt --all`. |
 | `.\gradlew buildRustDebug` | Builds `libhmem_jni.so` in debug mode using `cargo-ndk` for `arm64-v8a`. |
-| `.\gradlew buildRustRelease` | Builds `libhmem_jni.so` in release mode (LTO, opt-level=3, stripped debug info). |
+| `.\gradlew buildRustRelease` | Builds `libhmem_jni.so` in release mode (`fat` LTO, `opt-level=3`, `codegen-units=1`, stripped symbols). |
 | `.\gradlew copyRustDebug` | Copies debug `libhmem_jni.so` to `src/debug/jniLibs/arm64-v8a/`. |
 | `.\gradlew copyRustRelease` | Copies release `libhmem_jni.so` to `src/release/jniLibs/arm64-v8a/`. |
 | `.\gradlew cleanRust` | Deletes generated JNI libraries from `jniLibs` and the Rust `target/` directory. |
+| `.\gradlew downloadHmkpm` | Downloads the pinned `HMKPM` v3.3.0 `.kpm` module into generated assets (override with `-PhmkpmLocalFile=<path>`). |
+
+Optional Compose compiler stability reports and metrics can be generated with:
+
+```bash
+.\gradlew assembleDebug -PcomposeReports=true
+```
 
 ---
 
@@ -176,7 +183,7 @@ To run HuntMemory on your device:
 Ensure `cargo` binary directory (`~/.cargo/bin` or `%USERPROFILE%\.cargo\bin`) is included in your system `PATH`.
 
 ### `NDK not configured`
-Verify that `ANDROID_NDK_HOME` or `ndk.dir` in `local.properties` points to the exact NDK version `29.0.14206865`.
+Verify that `ANDROID_NDK_HOME` or `ndk.dir` in `local.properties` points to the exact NDK version `30.0.16248370`.
 
 ### Missing `libhmem_jni.so` at Runtime
 Run `.\gradlew copyRustDebug`, `.\gradlew copyRustRelease`, or `.\gradlew assembleDebug` to trigger the automated build and copy step.
@@ -215,11 +222,11 @@ HuntMemory utilizes **GitHub Actions** for continuous integration, automated doc
 - **Trigger**: Every push or pull request targeting `main` / `master`.
 - **Validation Steps**:
    1. **Rust Core**: Verifies code formatting (`cargo fmt`), runs host test suites (`cargo test`), and enforces strict compiler/linter checks (`cargo clippy -D warnings`).
-   2. **Android Build**: Configures JDK 21, Android SDK (API 37), NDK `29.0.14206865`, and `cargo-ndk`. Compiles the application and generates `arm64-v8a` Debug and Release APKs (signed when repository keystore secrets are configured).
+   2. **Android Build**: Configures JDK 21, Android SDK (API 37), NDK `30.0.16248370`, and `cargo-ndk`. Compiles the application and generates `arm64-v8a` Debug and Release APKs (signed when repository keystore secrets are configured).
 - **Artifacts**: Debug and Release APKs are uploaded as workflow artifacts for immediate testing.
 
 ### Automated Releases (`release.yml`)
-- **Trigger**: Pushing a version tag matching `v*` (e.g., `git tag v3.0.0 && git push origin v3.0.0`) or manual trigger via `workflow_dispatch`.
+- **Trigger**: Pushing a version tag matching `v*` (e.g., `git tag v4.2.0 && git push origin v4.2.0`) or manual trigger via `workflow_dispatch`.
 - **Output**: Builds the optimized Release APK (signed when repository keystore secrets are configured), generates cryptographic SHA256 checksums (`.sha256`), and publishes a GitHub Release with downloadable binaries and release notes.
 
 ### Automated Dependency Management (`dependabot.yml`)

@@ -6,16 +6,16 @@
 
 ## 1. Project Overview & Tech Stack
 
-**HuntMemory (HMem)** (`com.yervant.huntmem`, `versionName = "4.1.0"`, `versionCode = 410`) is an ARM64-only (`arm64-v8a` / `aarch64-linux-android`) process memory scanner, editor, and Lua 5.4 scripting overlay for **Android 10+ (API 29+)**. It pairs a **Kotlin + Jetpack Compose** presentation layer with a **Rust Edition 2024** native engine (`libhmem_jni.so`) running inside a `libsu` `UID 0` daemon, interfacing with kernel space via the external **[HuntMemory-KPM (HMKPM)](https://github.com/Yervant7/HuntMemory-KPM)** KernelPatch module.
+**HuntMemory (HMem)** (`com.yervant.huntmem`, `versionName = "4.2.0"`, `versionCode = 420`) is an ARM64-only (`arm64-v8a` / `aarch64-linux-android`) process memory scanner, editor, and Lua 5.4 scripting overlay for **Android 10+ (API 29+)**. It pairs a **Kotlin + Jetpack Compose** presentation layer with a **Rust Edition 2024** native engine (`libhmem_jni.so`) running inside a `libsu` `UID 0` daemon, interfacing with kernel space via the external **[HuntMemory-KPM (HMKPM)](https://github.com/Yervant7/HuntMemory-KPM)** KernelPatch module.
 
 ### Build & Dependency Versions
 
 | Layer | Component / Tool | Version / Spec | Source |
 | :--- | :--- | :--- | :--- |
-| **Build** | Gradle Wrapper | `9.9.1` | `gradle/wrapper/gradle-wrapper.properties` |
-| **Build** | AGP / Kotlin / Java | AGP `9.5.1`, Kotlin `2.4.21`, Java `21` | `gradle/libs.versions.toml`, `app/build.gradle.kts` |
-| **Android** | SDK / NDK | `minSdk 29`, `compileSdk 37` (minor `1`), `targetSdk 37`, NDK `29.0.14206865` | `app/build.gradle.kts` |
-| **UI** | Compose BOM / Material 3 | BOM `2026.09.00`, Material 3 `1.4.0`, Coil `2.7.0` | `gradle/libs.versions.toml` |
+| **Build** | Gradle Wrapper | `9.9.4` | `gradle/wrapper/gradle-wrapper.properties` |
+| **Build** | AGP / Kotlin / Java | AGP `9.5.3`, Kotlin `2.5.0`, Java `21` | `gradle/libs.versions.toml`, `app/build.gradle.kts` |
+| **Android** | SDK / NDK | `minSdk 29`, `compileSdk 37` (minor `1`), `targetSdk 37`, NDK `30.0.16248370` | `app/build.gradle.kts` |
+| **UI** | Compose BOM / Material 3 | BOM `2026.12.00`, Material 3 `1.5.0`, Coil `2.7.0` | `gradle/libs.versions.toml` |
 | **Root / Async** | `libsu` / Coroutines / Serialization | `libsu` `6.0.0`, Coroutines `1.11.0`, Serialization `1.13.0` | `gradle/libs.versions.toml` |
 | **Signing** | `lsplugin.apksign` | `1.5` (falls back to debug signing when keystore properties are unset) | `app/build.gradle.kts` |
 | **Native** | Rust (`hmem_jni` `0.2.0`) | Edition `2024`, `cdylib`, `aarch64-linux-android` default target in `.cargo/config.toml` | `app/src/main/hmem/` |
@@ -44,7 +44,7 @@ HuntMemory/
         │   ├── IHMemService.aidl    # App -> Root daemon Binder contract
         │   └── ILuaUiCallback.aidl  # Root daemon (Lua) -> App UI Binder callback contract
         ├── hmem/                    # Rust Cargo workspace
-        │   ├── Cargo.toml           # Workspace & release profile (opt-level=3, thin LTO, panic="unwind")
+        │   ├── Cargo.toml           # Workspace, strict lints & release profile (opt-level=3, fat LTO, stripped, panic="unwind")
         │   ├── .cargo/config.toml   # Default target aarch64-linux-android & linker strip flags
         │   ├── build.rs             # Emits warning when targeting non-aarch64-linux-android builds
         │   ├── justfile             # Manual cargo-ndk & clippy recipes
@@ -61,13 +61,13 @@ HuntMemory/
 
 These constraints are binding even where not explicitly enforced by compiler errors or legacy docs:
 
-1. **HMKPM Lockstep Versioning (`3.1.0`):**
-   - HuntMemory evolves in **lockstep** with the external `HuntMemory-KPM` repository and always pins the latest HMKPM release (`3.1.0`).
+1. **HMKPM Lockstep Versioning (`3.3.0`):**
+   - HuntMemory evolves in **lockstep** with the external `HuntMemory-KPM` repository and always pins the latest HMKPM release (`3.3.0`).
    - Do **not** add or preserve legacy compatibility shims for older KPM modules unless explicitly requested.
    - Any change to `Hmkpm*` C-ABI structs or magic numbers in `app/src/main/hmem/hmem_jni/src/kpm.rs` must stay synchronized with `HuntMemory-KPM`.
 
 2. **HMKPM Lockless Mode (Active Runtime Requirement):**
-   - Lockless Mode is a **live runtime condition** of HMKPM `3.1.0` on kernels where `mmap_lock` cannot be resolved (`is_lockless != 0`, `HMKPM_FEATURE_LOCKLESS`, `mmap_lock_offset < 0`, or `EOPNOTSUPP`/errno `95` on writes).
+   - Lockless Mode is a **live runtime condition** of HMKPM `3.3.0` on kernels where `mmap_lock` cannot be resolved (`is_lockless != 0`, `HMKPM_FEATURE_LOCKLESS`, `mmap_lock_offset < 0`, or `EOPNOTSUPP`/errno `95` on writes).
    - The app must continue to operate cleanly in **read-only mode** (allowing scans and reads while blocking/signaling writes and freezes in the UI and backend) whenever Lockless Mode is active.
 
 3. **Zero-FD Kernel Channel & SELinux Integrity Invariants:**
@@ -104,12 +104,13 @@ HuntMemory isolates execution across **four privilege domains**:
 - **Critical Boundary Rule:** `libhmem_jni.so` is **never** loaded in the app process; all native operations route through `HMemServiceConnection.service` (`IHMemService`).
 
 ### Layer 2: Root Service Process (Userspace — UID 0 via `libsu`)
-- `HMemService` (`RootService`) receives `NATIVE_LIB_DIR` from `HMemServiceConnection.bind(...)`, loads `libhmem_jni.so` via `NativeBridge.loadLibrary(this, customLibDir)`, and exposes `IHMemService.Stub` forwarding directly to `NativeBridge.native*`.
+- `HMemService` (`RootService`) enforces caller UID authorization, validates trusted native library and dump directories, loads `libhmem_jni.so` via `NativeBridge.loadLibrary(this, customLibDir)`, and exposes `IHMemService.Stub` forwarding directly to `NativeBridge.native*` (including zero-FD `nativeIsProcessAlive`, `nativeBatchReadWithFreezeBinary`, and kernel scan flag setters/getters).
+- `KpmAssetExporter` exports the pinned bundled `hmkpm.kpm` asset (downloaded via the `downloadHmkpm` Gradle task) to internal storage for installation.
 - Process enumeration (`ShellProcessProvider`) runs `ps -e -o uid,pid,rss,cmdline` via `libsu` `Shell.cmd(...)` and filters `uid >= 10000`.
 
 ### Layer 3: Native Engine (`app/src/main/hmem/hmem_jni`, Rust 2024 `cdylib`)
 - **`lib.rs`:** `JNI_OnLoad` installs the Android Logcat panic hook; exports JNI entry points guarded by `std::panic::catch_unwind`; manages `SESSIONS: OnceLock<Mutex<HashMap<String, ScanSession>>>`.
-- **`kpm.rs`:** HMKPM v3.1.0 syscall client (`SYS_GETRESUID = 148`, `HMKPM_MAGIC = 0x0048_4D4B_504D` .. `+11`), compile-time `size_of`/`align_of`/`offset_of` assertions across all 17 ABI structs, `AlignedStackBuf` (`<= 256` bytes), `AlignedHeapBuf` (8-byte aligned `Vec<u64>` backing), Layer 2 VMA enumeration (`enum_vmas*`), `/proc` fsnotify runtime control (`fsnotify_*`), and static `CACHED_VERSION`.
+- **`kpm.rs`:** HMKPM v3.3.0 syscall client (`SYS_GETRESUID = 148`, `HMKPM_MAGIC = 0x0048_4D4B_504D` .. `+11`), compile-time `size_of`/`align_of`/`offset_of` assertions across all 17 ABI structs, `HmkpmReq.flags`/`HmkpmBatchHdr.flags` (`HMKPM_IO_FLAG_SKIP_UNACCESSED`), `HMKPM_FEATURE_AF_FILTER`/`HMKPM_FEATURE_IO_FLAGS`, opt-in `PTE_AF` (`SKIP_UNACCESSED`/`ACCESSED_ONLY`) and `LOW_CONTENTION` flags, `AlignedStackBuf` (`<= 256` bytes), `AlignedHeapBuf` (8-byte aligned `Vec<u64>` backing), Layer 2 VMA enumeration (`enum_vmas*`), `/proc` fsnotify runtime control (`fsnotify_*`, lazy attach-once semantics), and static `CACHED_VERSION`.
 - **`v2p.rs`:** Zero-FD MMU page residency inspector (`V2pReader`, `HMKPM_MAGIC_ENUM_REGIONS` subtree skip + 4096-page `HMKPM_MAGIC_V2P_BATCH` fallback) returning contiguous `PAGE_FLAG_PRESENT` `(start, end)` ranges.
 - **`maps.rs`:** Layered region enumerator preferring BTF-gated Layer 2 `HMKPM_MAGIC_ENUM_VMAS` (zero `/proc/<pid>/maps` FDs), with streaming `/proc/<pid>/maps` parser + `V2pReader` and Layer 1 `HMKPM_MAGIC_ENUM_REGIONS` fallbacks, merging contiguous regions (`merged_count`), classifying region tags (`A`, `CA`, `CB`, `CD`, `CH`, `JH`, `S`, `AS`, `NL`, `F`, `CUSTOM`), and resolving module bases (including Android split-APK `!` paths).
 - **`scanner.rs`:** Multi-threaded (`std::thread::scope`, up to 8 workers) 4 MB chunked scanner with ARM64 NEON intrinsics (`std::arch::aarch64::*`) for `Byte`, `Short`, `Int`, `Long`, `Float`, `Double` (scalar `Float16`), NEON XOR-pair `Obscured*` (`vld2q_*` + `veorq_*`), 12B/16B `BigDouble`, homogeneous/heterogeneous `Group` scans, relative/unknown filters, and optional in-kernel scan (`ScanEngineMode`: `RustNeon = 0`, `Kernel = 1`, `Auto = 2`) via `kpm::scan_kernel`.
@@ -152,10 +153,8 @@ HuntMemory isolates execution across **four privilege domains**:
 
 ### Legacy Code & Refactoring Boundaries
 - **No Untouchable Modules:** No file or module in this repository is strictly frozen/off-limits; all subsystems may be refactored provided functional behavior, HMKPM C-ABI compatibility (`kpm.rs`), and Zero-FD kernel channel invariants remain intact.
-- **Deprecated Legacy JSON APIs:** The older JSON-based scan, filter, maps, and batch-write endpoints (`nativeScanMemory`, `nativeScanRange`, `nativeScanGroup`, `nativeScanObscured`, `nativeScanBigDouble`, `nativeFilterMatches*`, `nativeGetMemoryMaps`, `nativeBatchWrite`) across `IHMemService.aidl`, `NativeBridge.kt`, `MemoryEngine.kt`, and `lib.rs` are **deprecated legacy code**:
-  - All new features must exclusively use the binary / `*Fast` paginated APIs.
-  - Legacy JSON methods should be removed incrementally during cleanup.
-  - Keep JSON only where appropriate for low-frequency structured responses (`nativeGetHmkpmVersionInfo`, `nativeRunLuaScript` execution results, dynamic Lua menu definitions).
+- **No Legacy JSON Scan Endpoints:** Deprecated JSON-based scan, filter, maps, and batch-write endpoints have been removed from `IHMemService.aidl` in favor of the compact binary / `*Fast` paginated pipeline (`nativeScan*Fast`, `nativeFilter*Fast`, `nativeGetMemoryMapsBinary`, `nativeGetResultsPage`, `nativeBatchReadWithFreezeBinary`, `nativeBatchWriteBinary`).
+- Keep JSON strictly for low-frequency structured metadata (`nativeGetHmkpmVersionInfo`, `nativeGetFsnotifyStatus`/`nativeSetFsnotify*`, `nativeRunLuaScript` execution results, and dynamic Lua menu definitions).
 
 ---
 

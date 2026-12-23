@@ -94,6 +94,21 @@ object MemoryEngine {
         globalScanEngineMode = mode
     }
 
+    @Volatile
+    var globalKernelScanFlags: Int = 0
+        set(value) {
+            val masked = value and NativeBridge.KERNEL_SCAN_FLAGS_MASK
+            field = masked
+            HMemServiceConnection.syncKernelScanFlags(masked)
+        }
+
+    fun updateKernelScanFlags(skipUnaccessed: Boolean, lowContention: Boolean) {
+        var flags = 0
+        if (skipUnaccessed) flags = flags or NativeBridge.KERNEL_SCAN_FLAG_SKIP_UNACCESSED
+        if (lowContention) flags = flags or NativeBridge.KERNEL_SCAN_FLAG_LOW_CONTENTION
+        globalKernelScanFlags = flags
+    }
+
     enum class MemoryRegionType(val code: String, val title: String) {
         ANONYMOUS("A", "Anonymous"),
         ALLOC("CA", "C++ Alloc (malloc, scudo...)"),

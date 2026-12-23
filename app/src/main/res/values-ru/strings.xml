@@ -299,4 +299,111 @@
     <string name="oem_compat_dialog_item_battery_title">3. Экономия батареи без ограничений</string>
     <string name="oem_compat_dialog_item_battery_desc">Установите режим контроля активности на «Нет ограничений» для стабильной работы.</string>
     <string name="oem_compat_dialog_dismiss">Понятно</string>
+
+    <!-- HMKPM v3.1.0 / v3.3.0 Telemetry & Fsnotify Control -->
+    <string name="hmkpm_dialog_feature_scan_ext">Расширенное сканирование (значения и курсор)</string>
+    <string name="hmkpm_dialog_feature_scan_refine">Уточнение в ядре</string>
+    <string name="hmkpm_dialog_feature_read_chain">Цепочки указателей в ядре</string>
+    <string name="hmkpm_dialog_feature_enum_regions">Перечисление регионов MMU</string>
+    <string name="hmkpm_dialog_feature_enum_vmas">Перечисление именованных VMA (уровень 2)</string>
+    <string name="hmkpm_dialog_feature_fsnotify">Фильтр Fsnotify (/proc)</string>
+    <string name="hmkpm_dialog_feature_fsnotify_ctl">Управление Fsnotify (/proc)</string>
+    <string name="hmkpm_dialog_feature_af_filter">Фильтрация страниц PTE_AF</string>
+    <string name="hmkpm_dialog_feature_io_flags">Флаги запросов ввода-вывода (SKIP_UNACCESSED)</string>
+    <string name="hmkpm_dialog_kernel_version">Версия ядра</string>
+    <string name="hmkpm_dialog_mmu_geometry">Геометрия MMU</string>
+    <string name="hmkpm_dialog_sw_pan_mode">Режим SW PAN</string>
+    <string name="hmkpm_dialog_fsnotify_mode">Режим Fsnotify</string>
+    <string name="hmkpm_dialog_fsnotify_state_attached">подключено</string>
+    <string name="hmkpm_dialog_fsnotify_state_standby">ожидание</string>
+    <string name="hmkpm_dialog_fsnotify_ctl_title">Управление Fsnotify (/proc)</string>
+    <string name="hmkpm_dialog_fsnotify_mode_off">Выкл.</string>
+    <string name="hmkpm_dialog_fsnotify_mode_uids">UID</string>
+    <string name="hmkpm_dialog_fsnotify_mode_global">Глобально</string>
+    <string name="hmkpm_dialog_fsnotify_uids_label">Разрешённые UID (%1$d/%2$d)</string>
+    <string name="hmkpm_dialog_fsnotify_uids_empty">UID не настроены</string>
+    <string name="hmkpm_dialog_fsnotify_uid_root">UID 0 (Root)</string>
+    <string name="hmkpm_dialog_fsnotify_uid_app">UID приложения (%1$d)</string>
+    <string name="hmkpm_dialog_fsnotify_clear">Очистить</string>
+    <string name="hmkpm_dialog_fsnotify_select_apps">Выбрать приложения…</string>
+    <string name="hmkpm_fsnotify_picker_title">Выбор приложений</string>
+    <string name="hmkpm_fsnotify_picker_subtitle">Добавьте UID в список разрешений /proc fsnotify</string>
+    <string name="hmkpm_fsnotify_picker_search_placeholder">Поиск по имени, пакету или UID…</string>
+    <string name="hmkpm_fsnotify_picker_show_system">Системные приложения</string>
+    <string name="hmkpm_fsnotify_picker_limit_reached">Достигнут лимит в %1$d UID</string>
+    <string name="hmkpm_fsnotify_picker_empty">Подходящие приложения не найдены.</string>
+    <string name="hmkpm_fsnotify_picker_apply">Применить (%1$d)</string>
+    <string name="hmkpm_fsnotify_remove_uid_cd">Удалить UID</string>
+
+    <!-- Guided Process Banner -->
+    <string name="no_process_banner_title">Целевой процесс не подключён</string>
+    <string name="no_process_banner_desc">Выберите запущенное приложение на вкладке Процессы перед сканированием или редактированием памяти.</string>
+    <string name="no_process_banner_action">Выбрать процесс</string>
+
+    <!-- Operator Explanations & Smart Input -->
+    <string name="memory_menu_value_not_required_placeholder">Для этого оператора значение не требуется</string>
+    <string name="memory_menu_op_hint_equal">Ищет адреса со значением, равным введённому</string>
+    <string name="memory_menu_op_hint_not_equal">Ищет адреса со значением, отличным от введённого</string>
+    <string name="memory_menu_op_hint_greater">Ищет адреса со значением больше введённого</string>
+    <string name="memory_menu_op_hint_less">Ищет адреса со значением меньше введённого</string>
+    <string name="memory_menu_op_hint_greater_equal">Ищет адреса со значением больше или равным введённому</string>
+    <string name="memory_menu_op_hint_less_equal">Ищет адреса со значением меньше или равным введённому</string>
+    <string name="memory_menu_op_hint_unknown">Сохраняет все резидентные адреса для сравнения при следующем уточнении (без значения)</string>
+    <string name="memory_menu_op_hint_increased">Оставляет адреса, значение которых увеличилось с прошлого сканирования (без значения)</string>
+    <string name="memory_menu_op_hint_decreased">Оставляет адреса, значение которых уменьшилось с прошлого сканирования (без значения)</string>
+    <string name="memory_menu_op_hint_changed">Оставляет адреса, значение которых изменилось с прошлого сканирования (без значения)</string>
+    <string name="memory_menu_op_hint_unchanged">Оставляет адреса с неизменным значением (без значения)</string>
+    <string name="memory_menu_op_hint_increased_by">Оставляет адреса, увеличившиеся точно на введённую дельту</string>
+    <string name="memory_menu_op_hint_decreased_by">Оставляет адреса, уменьшившиеся точно на введённую дельту</string>
+
+    <!-- Checkpoints, Undo, Copy to Tab, Multi-Select & Pagination -->
+    <string name="memory_menu_save_checkpoint_button">Сохранить</string>
+    <string name="memory_menu_checkpoint_saved_button">Сохранено ✓</string>
+    <string name="memory_menu_checkpoint_saved_snackbar">Точка сохранения создана. Вернуться к ней можно кнопкой Отменить.</string>
+    <string name="memory_menu_undo_button">Отменить</string>
+    <string name="memory_menu_undo_button_with_count">Отменить (%1$d)</string>
+    <string name="memory_menu_undo_restored_snackbar">Восстановлено предыдущее уточнение (%1$d совпадений)</string>
+    <string name="memory_menu_copy_to_tab_button">В вкладку</string>
+    <string name="memory_menu_copy_to_tab_dialog_title">Копировать результаты во вкладку</string>
+    <string name="memory_menu_copy_to_tab_dialog_desc_all">Клонировать все %1$d результатов текущего поиска в другую вкладку для параллельного уточнения.</string>
+    <string name="memory_menu_copy_to_tab_dialog_desc_items">Копировать %1$d выбранных результатов в новую или существующую вкладку.</string>
+    <string name="memory_menu_copy_to_new_tab_option">+ Новая вкладка поиска</string>
+    <string name="memory_menu_copy_to_new_tab_subtitle">Создаёт отдельную новую вкладку с этими результатами</string>
+    <string name="memory_menu_copy_to_existing_tab_option">%1$s (%2$d совпадений)</string>
+    <string name="memory_menu_copy_to_existing_tab_subtitle">Объединяет в этой вкладке без дублирования адресов</string>
+    <string name="memory_menu_copied_to_tab_snackbar">Результаты скопированы в %1$s</string>
+    <string name="memory_menu_copy_item_to_tab_cd">Копировать результат в другую вкладку</string>
+    <string name="memory_menu_select_mode_button">Выбрать</string>
+    <string name="memory_menu_select_mode_cancel">Готово</string>
+    <string name="memory_menu_select_all_visible">Все</string>
+    <string name="memory_menu_selected_count_label">Выбрано: %1$d</string>
+    <string name="memory_menu_send_selected_to_editor">В редактор</string>
+    <string name="memory_menu_added_selected_to_address_table_snackbar">Выбрано и добавлено в таблицу адресов: %1$d.</string>
+    <string name="memory_menu_load_more_button">Загрузить ещё (+%1$d) • Показано %2$d из %3$d</string>
+    <string name="memory_menu_step_badge">Шаг %1$d</string>
+    <string name="memory_menu_checkpoints_badge">Сохранено: %1$d</string>
+    <string name="memory_menu_previous_value_badge">пред.: %1$s</string>
+
+    <!-- Friendly Scan Errors & Editor Ergonomics -->
+    <string name="memory_menu_friendly_error_empty_input">Введите значение для выбранного оператора или выберите относительный/неизвестный оператор.</string>
+    <string name="memory_menu_friendly_error_invalid_number">Значение \"%1$s\" недопустимо для выбранного типа (%2$s). Нажмите (?) для примеров синтаксиса.</string>
+    <string name="memory_menu_friendly_error_scan_failed">Не удалось завершить сканирование. Убедитесь, что процесс запущен и HMKPM активен.</string>
+    <string name="memory_menu_friendly_error_no_process">Целевой процесс не подключён. Сначала выберите приложение на вкладке Процессы.</string>
+    <string name="memory_menu_friendly_error_process_stopped">Подключённый процесс завершился. Подключитесь снова на вкладке Процессы.</string>
+    <string name="memory_menu_friendly_error_hmkpm_unavailable">Модуль ядра HMKPM недоступен или не отвечает.</string>
+    <string name="memory_menu_friendly_error_goto_failed">Не удалось вычислить выражение \"%1$s\". Проверьте hex-адрес, имя модуля или синтаксис указателя.</string>
+    <string name="address_table_header_actions">Действия</string>
+    <string name="address_table_edit_hint">Нажмите на строку или значение для редактирования</string>
+    <string name="address_table_delete_item_cd">Удалить адрес</string>
+
+    <!-- Bundled HMKPM Module Export & Kernel Scan Flags -->
+    <string name="hmkpm_export_card_title">Модуль HMKPM (v%1$s)</string>
+    <string name="hmkpm_export_card_missing_desc">Экспортируйте встроенный модуль .kpm v%1$s во внутреннее хранилище для установки в KernelPatch, APatch или KPM-Manager.</string>
+    <string name="hmkpm_export_card_mismatch_desc">Закреплён HMKPM v%1$s. Экспортируйте и загрузите встроенный модуль .kpm для совпадения с ABI движка.</string>
+    <string name="hmkpm_export_card_ready_desc">Встроенный модуль HMKPM v%1$s готов. При необходимости экспортируйте копию для переустановки.</string>
+    <string name="hmkpm_export_button">Экспорт .kpm</string>
+    <string name="hmkpm_export_success">%1$s экспортирован во внутреннее хранилище.</string>
+    <string name="hmkpm_export_error">Ошибка экспорта модуля .kpm: %1$s</string>
+    <string name="hunt_settings_kernel_low_contention">Низкоконкурентная блокировка</string>
+    <string name="hunt_settings_kernel_skip_unaccessed">Пропускать неиспользуемые (PTE_AF)</string>
 </resources>

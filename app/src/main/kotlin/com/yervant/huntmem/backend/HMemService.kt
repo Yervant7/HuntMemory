@@ -402,6 +402,17 @@ class HMemService : RootService() {
                     NativeBridge.nativeGetScanEngineMode()
                 }
 
+            override fun nativeSetKernelScanFlags(flags: Int) {
+                safeNativeVoidCall("nativeSetKernelScanFlags") {
+                    NativeBridge.nativeSetKernelScanFlags(flags)
+                }
+            }
+
+            override fun nativeGetKernelScanFlags(): Int =
+                safeNativeCall("nativeGetKernelScanFlags", 0) {
+                    NativeBridge.nativeGetKernelScanFlags()
+                }
+
             override fun nativeCancelScan() {
                 safeNativeVoidCall("nativeCancelScan") {
                     NativeBridge.nativeCancelScan()

@@ -18,7 +18,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  */
 
-//! Userspace client for the HMKPM (KernelPatch Module) v3.1.0.
+//! Userspace client for the HMKPM (KernelPatch Module) v3.3.0.
 //!
 //! ## Channel
 //! `getresuid` syscall using custom command magics:
@@ -44,12 +44,12 @@ use crate::logger;
 use std::sync::RwLock;
 
 pub const HMKPM_VERSION_MAJOR: u16 = 3;
-pub const HMKPM_VERSION_MINOR: u16 = 1;
+pub const HMKPM_VERSION_MINOR: u16 = 3;
 pub const HMKPM_VERSION_PATCH: u16 = 0;
 pub const HMKPM_VERSION_CODE: u32 = ((HMKPM_VERSION_MAJOR as u32) << 16)
     | ((HMKPM_VERSION_MINOR as u32) << 8)
     | (HMKPM_VERSION_PATCH as u32);
-pub const HMKPM_VERSION_STR: &str = "3.1.0";
+pub const HMKPM_VERSION_STR: &str = "3.3.0";
 
 pub const HMKPM_MAGIC: u64 = 0x0048_4D4B_504D;
 pub const HMKPM_MAGIC_READ: u64 = HMKPM_MAGIC + 1;
@@ -80,6 +80,8 @@ pub const HMKPM_FEATURE_SCAN_EXT: u64 = 1 << 10;
 pub const HMKPM_FEATURE_FSNOTIFY_FILTER: u64 = 1 << 11;
 pub const HMKPM_FEATURE_ENUM_VMAS: u64 = 1 << 12;
 pub const HMKPM_FEATURE_FSNOTIFY_CTL: u64 = 1 << 13;
+pub const HMKPM_FEATURE_AF_FILTER: u64 = 1 << 14;
+pub const HMKPM_FEATURE_IO_FLAGS: u64 = 1 << 15;
 pub const HMKPM_ALL_FEATURES: u64 = HMKPM_FEATURE_READ
     | HMKPM_FEATURE_WRITE
     | HMKPM_FEATURE_READ_BATCH
@@ -89,7 +91,9 @@ pub const HMKPM_ALL_FEATURES: u64 = HMKPM_FEATURE_READ
     | HMKPM_FEATURE_READ_CHAIN
     | HMKPM_FEATURE_SCAN_REFINE
     | HMKPM_FEATURE_ENUM_REGIONS
-    | HMKPM_FEATURE_SCAN_EXT;
+    | HMKPM_FEATURE_SCAN_EXT
+    | HMKPM_FEATURE_AF_FILTER
+    | HMKPM_FEATURE_IO_FLAGS;
 
 // Runtime Telemetry Enumerations (struct hmkpm_version_info)
 pub const HMKPM_LOCK_SRC_LOCKLESS: u8 = 0;
@@ -105,11 +109,16 @@ pub const HMKPM_FSNOTIFY_OFF: u8 = 0;
 pub const HMKPM_FSNOTIFY_GLOBAL: u8 = 1;
 pub const HMKPM_FSNOTIFY_CALLER_UIDS: u8 = 2;
 
+// Transfer & Batch Flags
+pub const HMKPM_IO_FLAG_SKIP_UNACCESSED: u32 = 1 << 0;
+pub const HMKPM_IO_FLAGS_MASK: u32 = HMKPM_IO_FLAG_SKIP_UNACCESSED;
+
 // Page Flags for V2P
 pub const HMKPM_PAGE_FLAG_PRESENT: u32 = 1 << 0;
 pub const HMKPM_PAGE_FLAG_RO: u32 = 1 << 1;
 pub const HMKPM_PAGE_FLAG_DIRTY: u32 = 1 << 2;
 pub const HMKPM_PAGE_FLAG_BLOCK: u32 = 1 << 3;
+pub const HMKPM_PAGE_FLAG_ACCESSED: u32 = 1 << 4;
 
 // Scan Types
 pub const HMKPM_SCAN_TYPE_I8: u8 = 1;
@@ -140,8 +149,15 @@ pub const HMKPM_SCAN_FLAG_COUNT_ALL: u8 = 1 << 0;
 pub const HMKPM_SCAN_FLAG_WITH_VALUES: u8 = 1 << 1;
 /// Resume from input `(resume_range_idx, resume_va)` cursor.
 pub const HMKPM_SCAN_FLAG_RESUME: u8 = 1 << 2;
-pub const HMKPM_SCAN_FLAGS_MASK: u8 =
-    HMKPM_SCAN_FLAG_COUNT_ALL | HMKPM_SCAN_FLAG_WITH_VALUES | HMKPM_SCAN_FLAG_RESUME;
+/// Skip resident pages/blocks with `PTE_AF == 0` without reading physical frames.
+pub const HMKPM_SCAN_FLAG_SKIP_UNACCESSED: u8 = 1 << 3;
+/// Release `mmap_read_lock(mm)` after each 512-byte slice copy and match outside the lock.
+pub const HMKPM_SCAN_FLAG_LOW_CONTENTION: u8 = 1 << 4;
+pub const HMKPM_SCAN_FLAGS_MASK: u8 = HMKPM_SCAN_FLAG_COUNT_ALL
+    | HMKPM_SCAN_FLAG_WITH_VALUES
+    | HMKPM_SCAN_FLAG_RESUME
+    | HMKPM_SCAN_FLAG_SKIP_UNACCESSED
+    | HMKPM_SCAN_FLAG_LOW_CONTENTION;
 
 pub const HMKPM_SCAN_STATUS_COMPLETE: u32 = 0;
 pub const HMKPM_SCAN_STATUS_TRUNCATED: u32 = 1;
@@ -149,7 +165,9 @@ pub const HMKPM_SCAN_STATUS_TRUNCATED: u32 = 1;
 // Pointer Chain Resolution Flags, Status & Limits
 pub const HMKPM_CHAIN_FLAG_DEREF_LAST: u16 = 1 << 0;
 pub const HMKPM_CHAIN_FLAG_PTR32: u16 = 1 << 1;
-pub const HMKPM_CHAIN_FLAGS_MASK: u16 = HMKPM_CHAIN_FLAG_DEREF_LAST | HMKPM_CHAIN_FLAG_PTR32;
+pub const HMKPM_CHAIN_FLAG_SKIP_UNACCESSED: u16 = 1 << 2;
+pub const HMKPM_CHAIN_FLAGS_MASK: u16 =
+    HMKPM_CHAIN_FLAG_DEREF_LAST | HMKPM_CHAIN_FLAG_PTR32 | HMKPM_CHAIN_FLAG_SKIP_UNACCESSED;
 
 pub const HMKPM_CHAIN_STATUS_OK: u32 = 0;
 pub const HMKPM_CHAIN_STATUS_FAULT_HOP: u32 = 1;
@@ -174,7 +192,9 @@ pub const HMKPM_REFINE_OP_INCREASED: u8 = 8;
 pub const HMKPM_REFINE_OP_DECREASED: u8 = 9;
 
 pub const HMKPM_REFINE_FLAG_WITH_VALUES: u8 = 1 << 0;
-pub const HMKPM_REFINE_FLAGS_MASK: u8 = HMKPM_REFINE_FLAG_WITH_VALUES;
+pub const HMKPM_REFINE_FLAG_SKIP_UNACCESSED: u8 = 1 << 1;
+pub const HMKPM_REFINE_FLAGS_MASK: u8 =
+    HMKPM_REFINE_FLAG_WITH_VALUES | HMKPM_REFINE_FLAG_SKIP_UNACCESSED;
 pub const HMKPM_MAX_REFINE_COUNT: usize = 1048576;
 
 // Mapped-Region Enumeration Flags & Limits
@@ -185,7 +205,9 @@ pub const HMKPM_REGION_FLAG_HAS_BLOCK: u32 = 1 << 3;
 
 pub const HMKPM_ENUM_FLAG_WRITABLE_ONLY: u32 = 1 << 0;
 pub const HMKPM_ENUM_FLAG_EXEC_ONLY: u32 = 1 << 1;
-pub const HMKPM_ENUM_FLAGS_MASK: u32 = HMKPM_ENUM_FLAG_WRITABLE_ONLY | HMKPM_ENUM_FLAG_EXEC_ONLY;
+pub const HMKPM_ENUM_FLAG_ACCESSED_ONLY: u32 = 1 << 2;
+pub const HMKPM_ENUM_FLAGS_MASK: u32 =
+    HMKPM_ENUM_FLAG_WRITABLE_ONLY | HMKPM_ENUM_FLAG_EXEC_ONLY | HMKPM_ENUM_FLAG_ACCESSED_ONLY;
 pub const HMKPM_MAX_ENUM_REGIONS: usize = 16384;
 
 // VMA Enumeration (Layer 2, BTF-Gated) Flags & Limits
@@ -270,7 +292,7 @@ pub const HMKPM_FSNOTIFY_CTL_SIZE: usize = 88;
 #[allow(dead_code)]
 const SYS_GETRESUID: libc::c_long = 148;
 
-/// Version and runtime telemetry layout matching `struct hmkpm_version_info` in KPM v3.1.0 (80 bytes).
+/// Version and runtime telemetry layout matching `struct hmkpm_version_info` in KPM v3.3.0 (80 bytes).
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HmkpmVersionInfo {
@@ -342,22 +364,22 @@ impl HmkpmVersionInfo {
     }
 }
 
-/// Request header for single read/write operations — layout identical to `struct hmkpm_req` in KPM.
+/// Request header for single read/write operations — layout identical to `struct hmkpm_req` in KPM v3.3.0.
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug)]
 pub struct HmkpmReq {
     pub pid: i32,
-    pub _pad: u32,
+    pub flags: u32,
     pub addr: u64,
     pub size: u64,
 }
 
-/// Request header for batch operations — layout identical to `struct hmkpm_batch_hdr` in KPM.
+/// Request header for batch operations — layout identical to `struct hmkpm_batch_hdr` in KPM v3.3.0.
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug)]
 pub struct HmkpmBatchHdr {
     pub pid: i32,
-    pub _pad: u32,
+    pub flags: u32,
     pub count: u64,
     pub data_total: u64,
 }
@@ -567,7 +589,10 @@ impl HmkpmVmaEntry {
     }
 }
 
-/// `/proc` fsnotify filter control payload — layout identical to `struct hmkpm_fsnotify_ctl` in KPM v3.1.0 (88 bytes).
+/// `/proc` fsnotify filter control payload — layout identical to `struct hmkpm_fsnotify_ctl` in KPM v3.3.0 (88 bytes).
+///
+/// With lazy attach-once in v3.3.0, `hooked` reports whether the `fsnotify` hook is currently
+/// attached (`0` in initial standby `off` mode even when the filter feature is available).
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HmkpmFsnotifyCtl {
@@ -617,8 +642,10 @@ const _: () = assert!(std::mem::offset_of!(HmkpmVersionInfo, features) == 40);
 const _: () = assert!(std::mem::offset_of!(HmkpmVersionInfo, version_str) == 64);
 const _: () = assert!(std::mem::size_of::<HmkpmReq>() == HMKPM_REQ_SIZE);
 const _: () = assert!(std::mem::align_of::<HmkpmReq>() == 8);
+const _: () = assert!(std::mem::offset_of!(HmkpmReq, flags) == 4);
 const _: () = assert!(std::mem::size_of::<HmkpmBatchHdr>() == HMKPM_BATCH_HDR_SIZE);
 const _: () = assert!(std::mem::align_of::<HmkpmBatchHdr>() == 8);
+const _: () = assert!(std::mem::offset_of!(HmkpmBatchHdr, flags) == 4);
 const _: () = assert!(std::mem::size_of::<HmkpmBatchEntry>() == HMKPM_BATCH_ENTRY_SIZE);
 const _: () = assert!(std::mem::align_of::<HmkpmBatchEntry>() == 8);
 const _: () = assert!(std::mem::size_of::<HmkpmV2pHdr>() == HMKPM_V2P_HDR_SIZE);
@@ -884,7 +911,7 @@ impl KpmReadBuffer {
                 req_ptr,
                 HmkpmReq {
                     pid: pid_i32,
-                    _pad: 0,
+                    flags: 0,
                     addr,
                     size: size as u64,
                 },
@@ -912,7 +939,7 @@ pub fn invalidate_version_cache() {
     *guard = None;
 }
 
-/// Validates the magic response, ABI struct size, and pinned v3.1.0 version metadata.
+/// Validates the magic response, ABI struct size, and pinned v3.3.0 version metadata.
 pub(crate) fn validate_version_info(
     ret: i64,
     info: &HmkpmVersionInfo,
@@ -954,7 +981,7 @@ pub(crate) fn validate_version_info(
     Ok(())
 }
 
-/// Internal uncached HMKPM v3.1.0 syscall probe.
+/// Internal uncached HMKPM v3.3.0 syscall probe.
 fn probe_version_uncached() -> Result<HmkpmVersionInfo, String> {
     let mut info = HmkpmVersionInfo::default();
     let info_ptr = &mut info as *mut HmkpmVersionInfo as *mut u8;
@@ -1078,7 +1105,7 @@ pub fn read_memory(pid: u32, addr: u64, buf: &mut [u8]) -> Result<(), String> {
                 req_ptr,
                 HmkpmReq {
                     pid: pid_i32,
-                    _pad: 0,
+                    flags: 0,
                     addr,
                     size: size as u64,
                 },
@@ -1114,7 +1141,7 @@ pub fn read_memory(pid: u32, addr: u64, buf: &mut [u8]) -> Result<(), String> {
             req_ptr,
             HmkpmReq {
                 pid: pid_i32,
-                _pad: 0,
+                flags: 0,
                 addr,
                 size: size as u64,
             },
@@ -1164,7 +1191,7 @@ pub fn write_memory_checked(pid: u32, addr: u64, data: &[u8]) -> Result<(), KpmE
                 req_ptr,
                 HmkpmReq {
                     pid: pid_i32,
-                    _pad: 0,
+                    flags: 0,
                     addr,
                     size: size as u64,
                 },
@@ -1205,7 +1232,7 @@ pub fn write_memory_checked(pid: u32, addr: u64, data: &[u8]) -> Result<(), KpmE
             req_ptr,
             HmkpmReq {
                 pid: pid_i32,
-                _pad: 0,
+                flags: 0,
                 addr,
                 size: size as u64,
             },
@@ -1302,7 +1329,7 @@ pub(crate) fn read_batch_into(
             hdr_ptr,
             HmkpmBatchHdr {
                 pid: pid_i32,
-                _pad: 0,
+                flags: 0,
                 count: count as u64,
                 data_total: data_total as u64,
             },
@@ -1438,7 +1465,7 @@ pub(crate) fn write_batch_checked_with_buf<T: AsRef<[u8]>>(
             hdr_ptr,
             HmkpmBatchHdr {
                 pid: pid_i32,
-                _pad: 0,
+                flags: 0,
                 count: count as u64,
                 data_total: data_total as u64,
             },
@@ -2162,20 +2189,25 @@ pub fn read_chain(pid: u32, chains: &[ChainRequest<'_>]) -> Result<Vec<ChainResu
 }
 
 /// Refines and compacts `(va, value)` candidates in-kernel via `HMKPM_MAGIC_SCAN_REFINE`
-/// using `HMKPM_REFINE_FLAG_WITH_VALUES`.
+/// using `HMKPM_REFINE_FLAG_WITH_VALUES` plus any caller-provided `extra_flags`
+/// (such as `HMKPM_REFINE_FLAG_SKIP_UNACCESSED`).
 ///
 /// Surviving entries (with updated live values) are compacted into `items[..matched]`
 /// and `items` is truncated to `matched`.
-pub fn scan_refine_values(
+pub fn scan_refine_values_with_flags(
     pid: u32,
     scan_type: u8,
     op: u8,
+    extra_flags: u8,
     criteria: HmkpmScanCriteria,
     items: &mut Vec<HmkpmScanValMatch>,
     max_matches: usize,
 ) -> Result<usize, String> {
     if pid == 0 {
         return Err("PID cannot be 0".to_string());
+    }
+    if (extra_flags & !HMKPM_REFINE_FLAGS_MASK) != 0 {
+        return Err(format!("Invalid refine flags: 0x{extra_flags:02x}"));
     }
     if !(HMKPM_SCAN_TYPE_I8..=HMKPM_SCAN_TYPE_F64).contains(&scan_type) {
         return Err(format!("Invalid refine scan_type: {scan_type}"));
@@ -2213,7 +2245,7 @@ pub fn scan_refine_values(
                 pid: pid_i32,
                 scan_type,
                 op,
-                flags: HMKPM_REFINE_FLAG_WITH_VALUES,
+                flags: HMKPM_REFINE_FLAG_WITH_VALUES | extra_flags,
                 _pad: 0,
                 count: count as u32,
                 max_matches: cap_u32,
@@ -2257,6 +2289,19 @@ pub fn scan_refine_values(
     items.truncate(matched);
 
     Ok(matched)
+}
+
+/// Refines and compacts `(va, value)` candidates in-kernel via `HMKPM_MAGIC_SCAN_REFINE`
+/// using default `HMKPM_REFINE_FLAG_WITH_VALUES` flags.
+pub fn scan_refine_values(
+    pid: u32,
+    scan_type: u8,
+    op: u8,
+    criteria: HmkpmScanCriteria,
+    items: &mut Vec<HmkpmScanValMatch>,
+    max_matches: usize,
+) -> Result<usize, String> {
+    scan_refine_values_with_flags(pid, scan_type, op, 0, criteria, items, max_matches)
 }
 
 /// Enumerates a single page of mapped user regions via `HMKPM_MAGIC_ENUM_REGIONS`.
@@ -2777,19 +2822,26 @@ mod tests {
             ..valid_info
         };
         let err_old = validate_version_info(valid_ret, &older_info, None).unwrap_err();
-        assert!(err_old.contains("pinned to v3.1.0"));
+        assert!(err_old.contains("pinned to v3.3.0"));
         assert!(err_old.contains("v3.0.0"));
 
+        let v31_info = HmkpmVersionInfo {
+            version_code: (3 << 16) | (1 << 8),
+            version_minor: 1,
+            ..valid_info
+        };
+        assert!(validate_version_info(valid_ret, &v31_info, None).is_err());
+
         let patch_mismatch_info = HmkpmVersionInfo {
-            version_code: (3 << 16) | (1 << 8) | 1,
+            version_code: (3 << 16) | (3 << 8) | 1,
             version_patch: 1,
             ..valid_info
         };
         assert!(validate_version_info(valid_ret, &patch_mismatch_info, None).is_err());
 
         let minor_mismatch_info = HmkpmVersionInfo {
-            version_code: (3 << 16) | (2 << 8),
-            version_minor: 2,
+            version_code: (3 << 16) | (4 << 8),
+            version_minor: 4,
             ..valid_info
         };
         assert!(validate_version_info(valid_ret, &minor_mismatch_info, None).is_err());
@@ -3029,6 +3081,44 @@ mod tests {
                 flags: 1,
                 ..Default::default()
             })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_v3_3_flags_and_validation() {
+        const {
+            assert!(HMKPM_FEATURE_AF_FILTER == (1 << 14));
+            assert!(HMKPM_FEATURE_IO_FLAGS == (1 << 15));
+            assert!((HMKPM_ALL_FEATURES & HMKPM_FEATURE_AF_FILTER) != 0);
+            assert!((HMKPM_ALL_FEATURES & HMKPM_FEATURE_IO_FLAGS) != 0);
+
+            assert!(HMKPM_IO_FLAGS_MASK == HMKPM_IO_FLAG_SKIP_UNACCESSED);
+            assert!(HMKPM_PAGE_FLAG_ACCESSED == (1 << 4));
+            assert!((HMKPM_SCAN_FLAGS_MASK & HMKPM_SCAN_FLAG_SKIP_UNACCESSED) != 0);
+            assert!((HMKPM_SCAN_FLAGS_MASK & HMKPM_SCAN_FLAG_LOW_CONTENTION) != 0);
+            assert!((HMKPM_CHAIN_FLAGS_MASK & HMKPM_CHAIN_FLAG_SKIP_UNACCESSED) != 0);
+            assert!((HMKPM_REFINE_FLAGS_MASK & HMKPM_REFINE_FLAG_SKIP_UNACCESSED) != 0);
+            assert!((HMKPM_ENUM_FLAGS_MASK & HMKPM_ENUM_FLAG_ACCESSED_ONLY) != 0);
+        }
+
+        let criteria = HmkpmScanCriteria {
+            exact: HmkpmScanCriteriaExact { val: 42, mask: 0 },
+        };
+        let mut items = vec![HmkpmScanValMatch {
+            va: 0x1000,
+            value: 42,
+        }];
+        assert!(
+            scan_refine_values_with_flags(
+                1234,
+                HMKPM_SCAN_TYPE_I32,
+                HMKPM_REFINE_OP_EXACT,
+                0x80,
+                criteria,
+                &mut items,
+                0
+            )
             .is_err()
         );
     }

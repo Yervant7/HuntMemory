@@ -266,12 +266,16 @@
     <string name="hmkpm_dialog_feature_enum_vmas">Enumeração de VMAs Nomeadas (Camada 2)</string>
     <string name="hmkpm_dialog_feature_fsnotify">Filtro Fsnotify (/proc)</string>
     <string name="hmkpm_dialog_feature_fsnotify_ctl">Controle Fsnotify (/proc)</string>
+    <string name="hmkpm_dialog_feature_af_filter">Filtragem de Páginas PTE_AF</string>
+    <string name="hmkpm_dialog_feature_io_flags">Flags de Requisição I/O (SKIP_UNACCESSED)</string>
     <string name="hmkpm_dialog_feature_lockless">Guarda de Segurança Lockless</string>
     <string name="hmkpm_dialog_mmap_offset">Offset do mmap_lock</string>
     <string name="hmkpm_dialog_kernel_version">Versão do Kernel</string>
     <string name="hmkpm_dialog_mmu_geometry">Geometria MMU</string>
     <string name="hmkpm_dialog_sw_pan_mode">Modo SW PAN</string>
     <string name="hmkpm_dialog_fsnotify_mode">Modo Fsnotify</string>
+    <string name="hmkpm_dialog_fsnotify_state_attached">anexado</string>
+    <string name="hmkpm_dialog_fsnotify_state_standby">em espera</string>
     <string name="hmkpm_dialog_fsnotify_ctl_title">Controle Fsnotify (/proc)</string>
     <string name="hmkpm_dialog_fsnotify_mode_off">Desligado</string>
     <string name="hmkpm_dialog_fsnotify_mode_uids">UIDs</string>
@@ -395,4 +399,6 @@
     <string name="hmkpm_export_button">Exportar .kpm</string>
     <string name="hmkpm_export_success">%1$s exportado para o armazenamento interno.</string>
     <string name="hmkpm_export_error">Falha ao exportar módulo .kpm: %1$s</string>
+    <string name="hunt_settings_kernel_low_contention">Lock de baixa contenção</string>
+    <string name="hunt_settings_kernel_skip_unaccessed">Ignorar não acessadas (PTE_AF)</string>
 </resources>

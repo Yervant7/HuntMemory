@@ -1000,6 +1000,7 @@ fun HmkpmInfoDialog(
     val context = LocalContext.current
     val appUid = remember { Process.myUid() }
     var fsnotifyStatus by remember { mutableStateOf<NativeBridge.FsnotifyStatus?>(null) }
+    var fsnotifyError by remember { mutableStateOf<String?>(null) }
     var isUpdatingFsnotify by remember { mutableStateOf(false) }
     var showFsnotifyAppPicker by remember { mutableStateOf(false) }
     var uidLabels by remember { mutableStateOf<Map<Int, String>>(emptyMap()) }
@@ -1010,9 +1011,12 @@ fun HmkpmInfoDialog(
             val status = withContext(Dispatchers.IO) {
                 NativeBridge.getFsnotifyStatus()
             }
-            fsnotifyStatus = status
             if (status.available) {
+                fsnotifyStatus = status
+                fsnotifyError = null
                 onFsnotifyModeChanged(status.mode)
+            } else {
+                fsnotifyError = status.error
             }
         }
     }
@@ -1029,7 +1033,12 @@ fun HmkpmInfoDialog(
                     val updated = withContext(Dispatchers.IO) {
                         NativeBridge.setFsnotifyUids(nextUids.toIntArray())
                     }
-                    fsnotifyStatus = updated
+                    if (updated.available) {
+                        fsnotifyStatus = updated
+                        fsnotifyError = null
+                    } else {
+                        fsnotifyError = updated.error
+                    }
                 } finally {
                     isUpdatingFsnotify = false
                 }
@@ -1210,6 +1219,14 @@ fun HmkpmInfoDialog(
                             enabled = versionInfo.supportsFsnotifyCtl
                         )
                         FeatureRow(
+                            label = stringResource(id = R.string.hmkpm_dialog_feature_af_filter),
+                            enabled = versionInfo.supportsAfFilter
+                        )
+                        FeatureRow(
+                            label = stringResource(id = R.string.hmkpm_dialog_feature_io_flags),
+                            enabled = versionInfo.supportsIoFlags
+                        )
+                        FeatureRow(
                             label = stringResource(id = R.string.hmkpm_dialog_feature_write),
                             enabled = versionInfo.supportsWrite,
                             disabledReason = if (isLockless) stringResource(id = R.string.main_screen_hmkpm_lockless_tag) else null
@@ -1249,9 +1266,20 @@ fun HmkpmInfoDialog(
                             label = stringResource(id = R.string.hmkpm_dialog_sw_pan_mode),
                             value = versionInfo.swPanMode
                         )
+                        val liveFsnotify = fsnotifyStatus?.takeIf { it.available }
+                        val fsnotifySummary = if (liveFsnotify != null) {
+                            val hookState = if (liveFsnotify.hooked) {
+                                stringResource(id = R.string.hmkpm_dialog_fsnotify_state_attached)
+                            } else {
+                                stringResource(id = R.string.hmkpm_dialog_fsnotify_state_standby)
+                            }
+                            "${liveFsnotify.mode} ($hookState)"
+                        } else {
+                            versionInfo.fsnotifyMode
+                        }
                         TelemetryRow(
                             label = stringResource(id = R.string.hmkpm_dialog_fsnotify_mode),
-                            value = fsnotifyStatus?.takeIf { it.available }?.mode ?: versionInfo.fsnotifyMode
+                            value = fsnotifySummary
                         )
                     }
                 }
@@ -1317,9 +1345,12 @@ fun HmkpmInfoDialog(
                                                         val updated = withContext(Dispatchers.IO) {
                                                             NativeBridge.setFsnotifyMode(code)
                                                         }
-                                                        fsnotifyStatus = updated
                                                         if (updated.available) {
+                                                            fsnotifyStatus = updated
+                                                            fsnotifyError = null
                                                             onFsnotifyModeChanged(updated.mode)
+                                                        } else {
+                                                            fsnotifyError = updated.error
                                                         }
                                                     } finally {
                                                         isUpdatingFsnotify = false
@@ -1503,7 +1534,7 @@ fun HmkpmInfoDialog(
                                 }
                             }
 
-                            val ctlErr = activeStatus?.takeIf { !it.available }?.error
+                            val ctlErr = fsnotifyError
                             if (!ctlErr.isNullOrBlank()) {
                                 Text(
                                     text = ctlErr,

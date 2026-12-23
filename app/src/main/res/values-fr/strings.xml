@@ -296,4 +296,111 @@
     <string name="oem_compat_dialog_item_battery_title">3. Économiseur de batterie sans restriction</string>
     <string name="oem_compat_dialog_item_battery_desc">Définissez la batterie sur \"Pas de restrictions\" pour assurer la recherche continue.</string>
     <string name="oem_compat_dialog_dismiss">Compris</string>
+
+    <!-- HMKPM v3.1.0 / v3.3.0 Telemetry & Fsnotify Control -->
+    <string name="hmkpm_dialog_feature_scan_ext">Analyse étendue (valeurs et curseur)</string>
+    <string name="hmkpm_dialog_feature_scan_refine">Affinement en noyau</string>
+    <string name="hmkpm_dialog_feature_read_chain">Chaînes de pointeurs en noyau</string>
+    <string name="hmkpm_dialog_feature_enum_regions">Énumération des régions matérielles</string>
+    <string name="hmkpm_dialog_feature_enum_vmas">Énumération des VMAs nommées (Couche 2)</string>
+    <string name="hmkpm_dialog_feature_fsnotify">Filtre Fsnotify procfs</string>
+    <string name="hmkpm_dialog_feature_fsnotify_ctl">Contrôle Fsnotify procfs</string>
+    <string name="hmkpm_dialog_feature_af_filter">Filtrage des pages PTE_AF</string>
+    <string name="hmkpm_dialog_feature_io_flags">Indicateurs E/S (SKIP_UNACCESSED)</string>
+    <string name="hmkpm_dialog_kernel_version">Version du noyau</string>
+    <string name="hmkpm_dialog_mmu_geometry">Géométrie MMU</string>
+    <string name="hmkpm_dialog_sw_pan_mode">Mode SW PAN</string>
+    <string name="hmkpm_dialog_fsnotify_mode">Mode Fsnotify</string>
+    <string name="hmkpm_dialog_fsnotify_state_attached">attaché</string>
+    <string name="hmkpm_dialog_fsnotify_state_standby">en veille</string>
+    <string name="hmkpm_dialog_fsnotify_ctl_title">Contrôle Fsnotify procfs</string>
+    <string name="hmkpm_dialog_fsnotify_mode_off">Désactivé</string>
+    <string name="hmkpm_dialog_fsnotify_mode_uids">UIDs</string>
+    <string name="hmkpm_dialog_fsnotify_mode_global">Global</string>
+    <string name="hmkpm_dialog_fsnotify_uids_label">UIDs autorisés (%1$d/%2$d)</string>
+    <string name="hmkpm_dialog_fsnotify_uids_empty">Aucun UID configuré</string>
+    <string name="hmkpm_dialog_fsnotify_uid_root">UID 0 (Root)</string>
+    <string name="hmkpm_dialog_fsnotify_uid_app">UID app (%1$d)</string>
+    <string name="hmkpm_dialog_fsnotify_clear">Effacer</string>
+    <string name="hmkpm_dialog_fsnotify_select_apps">Sélectionner des apps…</string>
+    <string name="hmkpm_fsnotify_picker_title">Sélectionner des applications</string>
+    <string name="hmkpm_fsnotify_picker_subtitle">Ajouter des UIDs à la liste autorisée /proc fsnotify</string>
+    <string name="hmkpm_fsnotify_picker_search_placeholder">Rechercher par nom, paquet ou UID…</string>
+    <string name="hmkpm_fsnotify_picker_show_system">Apps système</string>
+    <string name="hmkpm_fsnotify_picker_limit_reached">Limite de %1$d UIDs atteinte</string>
+    <string name="hmkpm_fsnotify_picker_empty">Aucune application correspondante.</string>
+    <string name="hmkpm_fsnotify_picker_apply">Appliquer (%1$d)</string>
+    <string name="hmkpm_fsnotify_remove_uid_cd">Retirer l\'UID</string>
+
+    <!-- Guided Process Banner -->
+    <string name="no_process_banner_title">Aucun processus cible attaché</string>
+    <string name="no_process_banner_desc">Sélectionnez une application en cours d\'exécution dans l\'onglet Processus avant d\'analyser ou de modifier la mémoire.</string>
+    <string name="no_process_banner_action">Choisir un processus</string>
+
+    <!-- Operator Explanations & Smart Input -->
+    <string name="memory_menu_value_not_required_placeholder">Aucune valeur requise pour cet opérateur</string>
+    <string name="memory_menu_op_hint_equal">Correspond aux adresses égales à la valeur saisie</string>
+    <string name="memory_menu_op_hint_not_equal">Correspond aux adresses différentes de la valeur saisie</string>
+    <string name="memory_menu_op_hint_greater">Correspond aux adresses strictement supérieures à la valeur saisie</string>
+    <string name="memory_menu_op_hint_less">Correspond aux adresses strictement inférieures à la valeur saisie</string>
+    <string name="memory_menu_op_hint_greater_equal">Correspond aux adresses supérieures ou égales à la valeur saisie</string>
+    <string name="memory_menu_op_hint_less_equal">Correspond aux adresses inférieures ou égales à la valeur saisie</string>
+    <string name="memory_menu_op_hint_unknown">Capture toutes les adresses résidentes pour comparer les changements au prochain affinement (sans valeur)</string>
+    <string name="memory_menu_op_hint_increased">Conserve les adresses dont la valeur a augmenté depuis l\'analyse précédente (sans valeur)</string>
+    <string name="memory_menu_op_hint_decreased">Conserve les adresses dont la valeur a diminué depuis l\'analyse précédente (sans valeur)</string>
+    <string name="memory_menu_op_hint_changed">Conserve les adresses dont la valeur a changé depuis l\'analyse précédente (sans valeur)</string>
+    <string name="memory_menu_op_hint_unchanged">Conserve les adresses dont la valeur est restée identique (sans valeur)</string>
+    <string name="memory_menu_op_hint_increased_by">Conserve les adresses ayant augmenté exactement du delta saisi</string>
+    <string name="memory_menu_op_hint_decreased_by">Conserve les adresses ayant diminué exactement du delta saisi</string>
+
+    <!-- Checkpoints, Undo, Copy to Tab, Multi-Select & Pagination -->
+    <string name="memory_menu_save_checkpoint_button">Enregistrer</string>
+    <string name="memory_menu_checkpoint_saved_button">Enregistré ✓</string>
+    <string name="memory_menu_checkpoint_saved_snackbar">Point de sauvegarde enregistré. Vous pouvez y revenir avec Annuler.</string>
+    <string name="memory_menu_undo_button">Annuler</string>
+    <string name="memory_menu_undo_button_with_count">Annuler (%1$d)</string>
+    <string name="memory_menu_undo_restored_snackbar">Affinement précédent restauré (%1$d résultats)</string>
+    <string name="memory_menu_copy_to_tab_button">Vers onglet</string>
+    <string name="memory_menu_copy_to_tab_dialog_title">Copier les résultats vers un onglet</string>
+    <string name="memory_menu_copy_to_tab_dialog_desc_all">Cloner les %1$d résultats actuels dans un autre onglet pour tester des affinements en parallèle.</string>
+    <string name="memory_menu_copy_to_tab_dialog_desc_items">Copier %1$d résultat(s) sélectionné(s) dans un onglet nouveau ou existant.</string>
+    <string name="memory_menu_copy_to_new_tab_option">+ Nouvel onglet de recherche</string>
+    <string name="memory_menu_copy_to_new_tab_subtitle">Crée un nouvel onglet indépendant avec ces résultats</string>
+    <string name="memory_menu_copy_to_existing_tab_option">%1$s (%2$d résultats)</string>
+    <string name="memory_menu_copy_to_existing_tab_subtitle">Fusionne dans cet onglet sans dupliquer les adresses existantes</string>
+    <string name="memory_menu_copied_to_tab_snackbar">Résultats copiés vers %1$s</string>
+    <string name="memory_menu_copy_item_to_tab_cd">Copier le résultat vers un autre onglet</string>
+    <string name="memory_menu_select_mode_button">Sélectionner</string>
+    <string name="memory_menu_select_mode_cancel">Terminé</string>
+    <string name="memory_menu_select_all_visible">Tout</string>
+    <string name="memory_menu_selected_count_label">%1$d sélectionné(s)</string>
+    <string name="memory_menu_send_selected_to_editor">Vers éditeur</string>
+    <string name="memory_menu_added_selected_to_address_table_snackbar">%1$d résultat(s) ajouté(s) à la table d\'adresses.</string>
+    <string name="memory_menu_load_more_button">Charger plus (+%1$d) • Affichage %2$d sur %3$d</string>
+    <string name="memory_menu_step_badge">Étape %1$d</string>
+    <string name="memory_menu_checkpoints_badge">%1$d enregistré(s)</string>
+    <string name="memory_menu_previous_value_badge">préc. : %1$s</string>
+
+    <!-- Friendly Scan Errors & Editor Ergonomics -->
+    <string name="memory_menu_friendly_error_empty_input">Veuillez saisir une valeur pour l\'opérateur choisi ou sélectionner un opérateur relatif/inconnu.</string>
+    <string name="memory_menu_friendly_error_invalid_number">La valeur \"%1$s\" est invalide pour le type sélectionné (%2$s). Touchez (?) pour des exemples.</string>
+    <string name="memory_menu_friendly_error_scan_failed">Impossible de terminer l\'analyse. Vérifiez que le processus cible est actif et que HMKPM répond.</string>
+    <string name="memory_menu_friendly_error_no_process">Aucun processus cible attaché. Sélectionnez d\'abord une application dans l\'onglet Processus.</string>
+    <string name="memory_menu_friendly_error_process_stopped">Le processus attaché n\'est plus en cours d\'exécution. Réattachez-le dans l\'onglet Processus.</string>
+    <string name="memory_menu_friendly_error_hmkpm_unavailable">Le module noyau HMKPM est indisponible ou inaccessible.</string>
+    <string name="memory_menu_friendly_error_goto_failed">Impossible de résoudre l\'expression \"%1$s\". Vérifiez l\'adresse hexadécimale, le module ou la syntaxe.</string>
+    <string name="address_table_header_actions">Actions</string>
+    <string name="address_table_edit_hint">Touchez la ligne ou la valeur pour modifier</string>
+    <string name="address_table_delete_item_cd">Supprimer l\'adresse</string>
+
+    <!-- Bundled HMKPM Module Export & Kernel Scan Flags -->
+    <string name="hmkpm_export_card_title">Module HMKPM (v%1$s)</string>
+    <string name="hmkpm_export_card_missing_desc">Exportez le module .kpm v%1$s intégré vers le stockage interne pour l\'installer via KernelPatch, APatch ou KPM-Manager.</string>
+    <string name="hmkpm_export_card_mismatch_desc">Épinglé sur HMKPM v%1$s. Exportez et chargez le module .kpm intégré pour correspondre à l\'ABI du moteur natif.</string>
+    <string name="hmkpm_export_card_ready_desc">Le module HMKPM v%1$s intégré est prêt. Exportez une copie si nécessaire pour une réinstallation.</string>
+    <string name="hmkpm_export_button">Exporter .kpm</string>
+    <string name="hmkpm_export_success">%1$s exporté vers le stockage interne.</string>
+    <string name="hmkpm_export_error">Échec de l\'export du module .kpm : %1$s</string>
+    <string name="hunt_settings_kernel_low_contention">Verrou à faible contention</string>
+    <string name="hunt_settings_kernel_skip_unaccessed">Ignorer non accédées (PTE_AF)</string>
 </resources>

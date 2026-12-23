@@ -20,14 +20,14 @@ graph TD
     end
 
     subgraph Root_Domain ["Root Service Process (Userspace - UID 0 via libsu)"]
-        RS["HMemService (RootService AIDL Server)"]
+        RS["HMemService (RootService AIDL + UID Auth)"]
         NB["NativeBridge (JNI @FastNative)"]
         subgraph Rust_Engine ["Rust Engine (libhmem_jni.so)"]
-            SCAN["Scanner (ARM NEON SIMD)"]
+            SCAN["Scanner (ARM NEON SIMD + Kernel)"]
             EDIT["Memory Editor & FreezeEngine"]
             SCRIPT["Lua 5.4 Engine (mlua + hmem.* API)"]
-            MAPS["Maps Streaming Parser & V2P Inspector"]
-            KPMC["HMKPM Client (Zero-Copy Kernel Interface)"]
+            MAPS["VMA / Maps Parser & V2P Inspector"]
+            KPMC["HMKPM Client (v3.3.0 Kernel Interface)"]
         end
     end
 
@@ -59,10 +59,15 @@ The user-facing presentation layer runs in a standard Android app process and is
 
 ### Key Components
 
-- **`OverlayService`**:
-  - Implements an Android `LifecycleService` providing lifecycle support (`SavedStateRegistryOwner`, `ViewModelStoreOwner`) to Compose floating windows.
+- **`OverlayService` & `MemoryScanRunner`**:
+  - Implements an Android `LifecycleService` providing lifecycle support (`SavedStateRegistryOwner`, `ViewModelStoreOwner`, `foregroundServiceType="specialUse"`) to Compose floating windows.
+  - Scopes `MemoryScanRunner` and lifecycle-aware `StateFlow` collection (`collectAsStateWithLifecycle`) to the overlay service lifecycle, pausing background process polling when the Processes tab is hidden.
   - Attaches views to the system `WindowManager` using `WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY`.
   - Supports dynamic resizing, repositioning, and collapse into a floating bubble overlay.
+
+- **`KpmAssetExporter` & `FsnotifyAppPickerDialog`**:
+  - `KpmAssetExporter` exports the pinned bundled `hmkpm.kpm` asset (fetched at build time by `downloadHmkpm`) to internal storage for installation in KernelPatch, APatch, or KPM-Manager.
+  - `FsnotifyAppPickerDialog` lets users select up to 16 caller UIDs for the runtime `/proc` `fsnotify` allowlist.
 
 - **`LuaCanvasOverlay` & `LuaUiBridge`**:
   - Hardware-accelerated transparent overlay window rendering 2D geometry, text, bounding boxes, and telemetry overlays over applications using Compose `DrawScope`.
@@ -84,13 +89,13 @@ To operate with root privileges and access low-level OS interfaces (`/proc/<pid>
 ### Key Components
 
 - **`libsu` RootService**:
-  - Utilizes `top.canyie.pine` / `com.github.topjohnwu.libsu` to spawn an isolated root daemon executing with `UID 0`.
-  - Communicates with the application process across process boundaries using standard Android Binder and AIDL (`IHMemService.aidl`).
+  - Utilizes `com.github.topjohnwu.libsu` (`6.0.0`) to spawn an isolated root daemon executing with `UID 0`.
+  - Communicates with the application process across process boundaries using standard Android Binder and AIDL (`IHMemService.aidl` and reverse `ILuaUiCallback.aidl`).
 
 - **`HMemService`**:
-  - Implements the server-side AIDL interface.
+  - Implements the server-side AIDL interface with caller UID authorization and validation of trusted native library and dump directories.
   - Loads the compiled native binary (`libhmem_jni.so`) in the root context.
-  - Manages session IDs, process attachment state, and life-cycle events.
+  - Exposes compact binary IPC endpoints (`nativeScan*Fast`, `nativeFilter*Fast`, `nativeGetMemoryMapsBinary`, `nativeGetResultsPage`, `nativeBatchWriteBinary`, `nativeBatchReadWithFreezeBinary`), zero-FD process liveness checks (`nativeIsProcessAlive` via `kill(pid, 0)`), session checkpoint/clone/undo calls, runtime `/proc` `fsnotify` controls, and opt-in kernel scan flag configuration (`nativeSetKernelScanFlags`/`nativeGetKernelScanFlags`).
 
 ---
 
@@ -136,6 +141,7 @@ HuntMemory interacts directly with physical memory through **HMKPM**, a speciali
   - Traverses the target process page tables directly (`task->mm->pgd`).
   - Resolves virtual-to-physical memory mappings.
 
-- **Aligned Transfer Buffers & Lockless Read-Only Mode**:
+- **Aligned Transfer Buffers, HMKPM v3.3.0 & Lockless Read-Only Mode**:
   - Small single transfers ($\le 256$ bytes) use an 8-byte aligned `AlignedStackBuf`, while large reads, writes, and scan loops use reusable 8-byte aligned heap buffers (`AlignedHeapBuf` / `KpmReadBuffer`).
+  - Supports opt-in `PTE_AF` (`HMKPM_PAGE_FLAG_ACCESSED`, `HMKPM_FEATURE_AF_FILTER`, `HMKPM_FEATURE_IO_FLAGS`) filtering, `HMKPM_SCAN_FLAG_LOW_CONTENTION` locking, Layer 2 BTF-gated VMA enumeration (`HMKPM_MAGIC_ENUM_VMAS`), and lazy attach-once `/proc` `fsnotify` runtime control (`HMKPM_MAGIC_FSNOTIFY_CTL`).
   - When `mm_struct->mmap_lock` is unavailable on a kernel, HMKPM activates Lockless read-only mode (`is_lockless = 1`, `HMKPM_FEATURE_LOCKLESS`), preserving read, scan, V2P, and enumeration operations while returning `-EOPNOTSUPP` on writes.

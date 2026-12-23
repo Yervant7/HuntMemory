@@ -138,6 +138,8 @@ private const val PREF_REQ_WRITE = "hunt_settings_req_write"
 private const val PREF_INC_SWAPPED = "hunt_settings_inc_swapped"
 private const val PREF_MIN_SIZE = "hunt_settings_min_size"
 private const val PREF_SCAN_ENGINE = "hunt_settings_scan_engine"
+private const val PREF_KERNEL_SKIP_UNACCESSED = "hunt_settings_kernel_skip_unaccessed"
+private const val PREF_KERNEL_LOW_CONTENTION = "hunt_settings_kernel_low_contention"
 
 internal fun ensureSettingsLoaded(context: Context) {
     if (!HuntSettingsRepository.tryMarkLoaded()) return
@@ -170,6 +172,13 @@ internal fun ensureSettingsLoaded(context: Context) {
 
     val engineCode = prefs.getInt(PREF_SCAN_ENGINE, MemoryEngine.globalScanEngineMode.code)
     MemoryEngine.updateScanEngineMode(MemoryEngine.ScanEngineMode.fromCode(engineCode))
+
+    val skipUnaccessed = prefs.getBoolean(PREF_KERNEL_SKIP_UNACCESSED, false)
+    val lowContention = prefs.getBoolean(PREF_KERNEL_LOW_CONTENTION, false)
+    MemoryEngine.updateKernelScanFlags(
+        skipUnaccessed = skipUnaccessed,
+        lowContention = lowContention
+    )
 }
 
 private fun persistSettings(
@@ -180,7 +189,9 @@ private fun persistSettings(
     requireWrite: Boolean,
     includeSwapped: Boolean,
     minSize: Long,
-    engineMode: MemoryEngine.ScanEngineMode
+    engineMode: MemoryEngine.ScanEngineMode,
+    kernelSkipUnaccessed: Boolean,
+    kernelLowContention: Boolean
 ) {
     val cleanRegions = selectedRegions.filter { it != MemoryEngine.MemoryRegionType.CUSTOM }
     HuntSettingsRepository.updateRegions(cleanRegions.ifEmpty { defaultRegions }, customFilter)
@@ -192,6 +203,10 @@ private fun persistSettings(
         minSize = minSize
     )
     MemoryEngine.updateScanEngineMode(engineMode)
+    MemoryEngine.updateKernelScanFlags(
+        skipUnaccessed = kernelSkipUnaccessed,
+        lowContention = kernelLowContention
+    )
 
     val prefs = context.getSharedPreferences(HuntMemApplication.SP_NAME, Context.MODE_PRIVATE)
     prefs.edit {
@@ -202,6 +217,8 @@ private fun persistSettings(
         putBoolean(PREF_INC_SWAPPED, includeSwapped)
         putLong(PREF_MIN_SIZE, minSize)
         putInt(PREF_SCAN_ENGINE, engineMode.code)
+        putBoolean(PREF_KERNEL_SKIP_UNACCESSED, kernelSkipUnaccessed)
+        putBoolean(PREF_KERNEL_LOW_CONTENTION, kernelLowContention)
     }
 }
 
@@ -249,6 +266,17 @@ fun HuntSettings(
         )
     }
     val scanEngineMode = remember { mutableStateOf(MemoryEngine.globalScanEngineMode) }
+    val hmkpmVersion by NativeBridge.hmkpmVersion.collectAsState()
+    val kernelSkipUnaccessed = remember {
+        mutableStateOf(
+            (MemoryEngine.globalKernelScanFlags and NativeBridge.KERNEL_SCAN_FLAG_SKIP_UNACCESSED) != 0
+        )
+    }
+    val kernelLowContention = remember {
+        mutableStateOf(
+            (MemoryEngine.globalKernelScanFlags and NativeBridge.KERNEL_SCAN_FLAG_LOW_CONTENTION) != 0
+        )
+    }
     val showAdvancedOptions = remember { mutableStateOf(false) }
 
     val saveCurrentState: () -> Unit = {
@@ -260,7 +288,9 @@ fun HuntSettings(
             requireWrite = requireWrite.value,
             includeSwapped = includeSwapped.value,
             minSize = minSize.value.toLongOrNull()?.coerceAtLeast(0L) ?: 0L,
-            engineMode = scanEngineMode.value
+            engineMode = scanEngineMode.value,
+            kernelSkipUnaccessed = kernelSkipUnaccessed.value,
+            kernelLowContention = kernelLowContention.value
         )
     }
 
@@ -550,6 +580,36 @@ fun HuntSettings(
                             modifier = Modifier.weight(1.1f),
                             shape = RoundedCornerShape(4.dp)
                         )
+                    }
+
+                    // Row 3: Opt-in HMKPM v3.3.0 Kernel Scan Flags
+                    if (scanEngineMode.value != MemoryEngine.ScanEngineMode.RUST_NEON &&
+                        hmkpmVersion?.supportsAfFilter == true
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            CompactFilterChip(
+                                label = stringResource(R.string.hunt_settings_kernel_low_contention),
+                                checked = kernelLowContention.value,
+                                onCheckedChange = {
+                                    kernelLowContention.value = it
+                                    saveCurrentState()
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                            CompactFilterChip(
+                                label = stringResource(R.string.hunt_settings_kernel_skip_unaccessed),
+                                checked = kernelSkipUnaccessed.value,
+                                onCheckedChange = {
+                                    kernelSkipUnaccessed.value = it
+                                    saveCurrentState()
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
                     }
                 }
             }

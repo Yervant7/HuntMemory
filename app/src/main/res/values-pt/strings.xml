@@ -366,4 +366,41 @@
     <string name="hmkpm_export_button">Exportar .kpm</string>
     <string name="hmkpm_export_success">%1$s exportado para o armazenamento interno.</string>
     <string name="hmkpm_export_error">Falha ao exportar módulo .kpm: %1$s</string>
+
+    <!-- HMKPM v3.1.0 / v3.3.0 Telemetry, Fsnotify & Kernel Scan Flags -->
+    <string name="hmkpm_dialog_feature_scan_ext">Varredura Estendida (Valores e Cursor)</string>
+    <string name="hmkpm_dialog_feature_scan_refine">Refinamento no Kernel</string>
+    <string name="hmkpm_dialog_feature_read_chain">Cadeias de Ponteiros no Kernel</string>
+    <string name="hmkpm_dialog_feature_enum_regions">Enumeração de Regiões MMU</string>
+    <string name="hmkpm_dialog_feature_enum_vmas">Enumeração de VMAs Nomeadas (Camada 2)</string>
+    <string name="hmkpm_dialog_feature_fsnotify">Filtro Fsnotify (/proc)</string>
+    <string name="hmkpm_dialog_feature_fsnotify_ctl">Controlo Fsnotify (/proc)</string>
+    <string name="hmkpm_dialog_feature_af_filter">Filtragem de Páginas PTE_AF</string>
+    <string name="hmkpm_dialog_feature_io_flags">Flags de Pedido I/O (SKIP_UNACCESSED)</string>
+    <string name="hmkpm_dialog_kernel_version">Versão do Kernel</string>
+    <string name="hmkpm_dialog_mmu_geometry">Geometria MMU</string>
+    <string name="hmkpm_dialog_sw_pan_mode">Modo SW PAN</string>
+    <string name="hmkpm_dialog_fsnotify_mode">Modo Fsnotify</string>
+    <string name="hmkpm_dialog_fsnotify_state_attached">anexado</string>
+    <string name="hmkpm_dialog_fsnotify_state_standby">em espera</string>
+    <string name="hmkpm_dialog_fsnotify_ctl_title">Controlo Fsnotify (/proc)</string>
+    <string name="hmkpm_dialog_fsnotify_mode_off">Desligado</string>
+    <string name="hmkpm_dialog_fsnotify_mode_uids">UIDs</string>
+    <string name="hmkpm_dialog_fsnotify_mode_global">Global</string>
+    <string name="hmkpm_dialog_fsnotify_uids_label">UIDs permitidos (%1$d/%2$d)</string>
+    <string name="hmkpm_dialog_fsnotify_uids_empty">Nenhum UID configurado</string>
+    <string name="hmkpm_dialog_fsnotify_uid_root">UID 0 (Root)</string>
+    <string name="hmkpm_dialog_fsnotify_uid_app">UID da App (%1$d)</string>
+    <string name="hmkpm_dialog_fsnotify_clear">Limpar</string>
+    <string name="hmkpm_dialog_fsnotify_select_apps">Selecionar Apps do Utilizador…</string>
+    <string name="hmkpm_fsnotify_picker_title">Selecionar Aplicações</string>
+    <string name="hmkpm_fsnotify_picker_subtitle">Adicione UIDs à lista permitida do fsnotify (/proc)</string>
+    <string name="hmkpm_fsnotify_picker_search_placeholder">Pesquisar por nome, pacote ou UID…</string>
+    <string name="hmkpm_fsnotify_picker_show_system">Apps do sistema</string>
+    <string name="hmkpm_fsnotify_picker_limit_reached">Limite máximo de %1$d UIDs atingido</string>
+    <string name="hmkpm_fsnotify_picker_empty">Nenhuma aplicação encontrada.</string>
+    <string name="hmkpm_fsnotify_picker_apply">Aplicar (%1$d)</string>
+    <string name="hmkpm_fsnotify_remove_uid_cd">Remover UID</string>
+    <string name="hunt_settings_kernel_low_contention">Lock de baixa contenção</string>
+    <string name="hunt_settings_kernel_skip_unaccessed">Ignorar não acedidas (PTE_AF)</string>
 </resources>

@@ -41,7 +41,7 @@
 * **Host Platform:** Windows 11.
 * **Target Platforms:** Physical 64-bit ARM devices (`arm64-v8a` / `aarch64-linux-android`).
 * **Android Target:** `minSdk = 29` (Android 10), `targetSdk = 37`, `compileSdk = 37`.
-* **Toolchains:** Gradle 9.x, Kotlin 2.x (official Compose compiler), Java 21 LTS, Rust Edition 2024 (`rustc 1.90+`), Android NDK 29+.
+* **Toolchains:** Gradle 9.x, Kotlin 2.5+ (official Compose compiler), Java 21 LTS, Rust Edition 2024 (`rustc 1.90+`), Android NDK 30+.
 * **Language Rules:** **Kotlin, Rust 2024, and pure C only. DO NOT use or generate C++.**
 * **Codebase Language:** All code, comments, documentation, and commit messages must be strictly in **English**. Non-English strings belong exclusively in `res/values-*/strings.xml`.
 

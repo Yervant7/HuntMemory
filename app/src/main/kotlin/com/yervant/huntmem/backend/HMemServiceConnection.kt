@@ -53,7 +53,9 @@ object HMemServiceConnection : ServiceConnection {
     private val connectionScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
     private val stateLock = Any()
     private val scanModeChannel = Channel<Int>(Channel.CONFLATED)
+    private val kernelScanFlagsChannel = Channel<Int>(Channel.CONFLATED)
     private var modeSyncJob: Job? = null
+    private var kernelScanFlagsSyncJob: Job? = null
     private var reconnectJob: Job? = null
 
     @Volatile
@@ -122,6 +124,29 @@ object HMemServiceConnection : ServiceConnection {
         ensureModeSyncWorker()
     }
 
+    private fun ensureKernelScanFlagsSyncWorker() {
+        synchronized(stateLock) {
+            if (kernelScanFlagsSyncJob?.isActive == true) return
+            kernelScanFlagsSyncJob = connectionScope.launch {
+                for (flags in kernelScanFlagsChannel) {
+                    try {
+                        NativeBridge.setKernelScanFlags(flags)
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "Failed to sync kernel scan flags ($flags): ${t.message}")
+                    }
+                }
+            }
+        }
+    }
+
+    /** Queues opt-in HMKPM v3.3.0 scan flags for serialized Binder IPC delivery on the connection IO scope. */
+    fun syncKernelScanFlags(flags: Int) {
+        kernelScanFlagsChannel.trySend(flags and NativeBridge.KERNEL_SCAN_FLAGS_MASK)
+        ensureKernelScanFlagsSyncWorker()
+    }
+
     /**
      * Dispatches best-effort cleanup IPC to the root daemon on the process-scoped connection scope
      * so teardown outlives a destroyed `LifecycleService` without attaching `NonCancellable` jobs.
@@ -148,6 +173,7 @@ object HMemServiceConnection : ServiceConnection {
         _isConnected.value = true
         Log.i(TAG, "Root HMemService connected successfully!")
         syncScanEngineMode(MemoryEngine.globalScanEngineMode.code)
+        syncKernelScanFlags(MemoryEngine.globalKernelScanFlags)
         connectionScope.launch {
             try {
                 NativeBridge.getHmkpmVersionInfo(forceRefresh = true)

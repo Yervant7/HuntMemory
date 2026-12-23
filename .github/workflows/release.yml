@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release Tag Name (e.g. v3.1.0)'
+        description: 'Release Tag Name (e.g. v4.2.0)'
         required: true
         type: string
       prerelease:
@@ -49,13 +49,13 @@ jobs:
         uses: android-actions/setup-android@v4
         with:
           packages: >-
-            ndk;29.0.14206865
+            ndk;30.0.16248370
 
       - name: Accept Android SDK Licenses & Set Environment
         run: |
           yes | sdkmanager --licenses || true
-          echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT}/ndk/29.0.14206865" >> $GITHUB_ENV
-          echo "ANDROID_NDK_ROOT=${ANDROID_SDK_ROOT}/ndk/29.0.14206865" >> $GITHUB_ENV
+          echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT}/ndk/30.0.16248370" >> $GITHUB_ENV
+          echo "ANDROID_NDK_ROOT=${ANDROID_SDK_ROOT}/ndk/30.0.16248370" >> $GITHUB_ENV
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -104,7 +104,7 @@ jobs:
             TAG="${{ inputs.tag_name }}"
           fi
           if [ -z "$TAG" ]; then
-            TAG="v3.1.0"
+            TAG="v4.2.0"
           fi
 
           mkdir -p release_dist

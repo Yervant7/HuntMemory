@@ -46,6 +46,9 @@ pub const PAGE_FLAG_DIRTY: u32 = kpm::HMKPM_PAGE_FLAG_DIRTY;
 /// Bit flag indicating that the translation corresponds to a huge block mapping.
 #[allow(dead_code)]
 pub const PAGE_FLAG_BLOCK: u32 = kpm::HMKPM_PAGE_FLAG_BLOCK;
+/// Bit flag indicating that the page access flag (`PTE_AF`) is set.
+#[allow(dead_code)]
+pub const PAGE_FLAG_ACCESSED: u32 = kpm::HMKPM_PAGE_FLAG_ACCESSED;
 
 /// Default batch size for V2P translation queries (4096 entries = 16 MiB at 4 KiB/page).
 const V2P_DEFAULT_BATCH_SIZE: usize = 4096;

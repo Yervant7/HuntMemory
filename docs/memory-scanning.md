@@ -39,12 +39,15 @@ graph TD
 1. `build_scan_tasks` partitions target regions into 4 KiB-aligned `ScanTask` slices of up to **`CHUNK_SIZE` (4 MiB)** with a boundary overlap window (`max_step - 1`) to preserve matches spanning slice boundaries.
 2. Worker threads (up to 8 via `std::thread::scope`) query `V2pReader::get_present_ranges` (`HMKPM_MAGIC_V2P_BATCH`, 4096 pages per batch) to coalesce contiguous `PAGE_FLAG_PRESENT` pages and hugepage blocks into resident `(start_addr, end_addr)` intervals.
 3. Only resident intervals are read into reusable 8-byte aligned `KpmReadBuffer` buffers and scanned via ARM64 NEON SIMD intrinsics, or dispatched directly to kernel space via `HMKPM_MAGIC_SCAN_KERNEL` when `ScanEngineMode` selects in-kernel scanning.
+4. When `HMKPM_FEATURE_AF_FILTER` is available, users can opt into two HMKPM v3.3.0 in-kernel scan flags via **Settings** (`nativeSetKernelScanFlags` / `nativeGetKernelScanFlags`):
+   - **`HMKPM_SCAN_FLAG_LOW_CONTENTION` (`1 << 4`)**: Releases `mmap_read_lock(mm)` after each 512-byte slice copy and performs matching and match flushes outside the lock.
+   - **`HMKPM_SCAN_FLAG_SKIP_UNACCESSED` (`1 << 3`)**: Skips pages whose hardware `PTE_AF` (`HMKPM_PAGE_FLAG_ACCESSED`) bit is unset during `SCAN_KERNEL` and `SCAN_REFINE` (`HMKPM_REFINE_FLAG_SKIP_UNACCESSED`).
 
 ---
 
 ## 🗺️ 3. Memory Region Classification & Filtering
 
-Memory regions are streamed from `/proc/<pid>/maps` (with `HMKPM_MAGIC_ENUM_REGIONS` fallback when `/proc/<pid>/maps` is inaccessible) and filtered for physical residency via `V2pReader` (`HMKPM_MAGIC_V2P_BATCH`).
+Memory regions prefer Layer 2 BTF-gated kernel VMA enumeration (`HMKPM_MAGIC_ENUM_VMAS`, zero `/proc/<pid>/maps` FDs), falling back to streaming `/proc/<pid>/maps` parsing and Layer 1 hardware page-table enumeration (`HMKPM_MAGIC_ENUM_REGIONS`), and are filtered for physical residency via `V2pReader` (`HMKPM_MAGIC_V2P_BATCH`).
 
 ### Memory Region Types
 
@@ -121,8 +124,10 @@ HuntMemory provides full native support for **IEEE 754 16-bit half-precision flo
 ## ⚡ 6. High-Throughput Binary Serialization
 
 To eliminate JSON serialization and garbage collection pauses across the JNI bridge when dealing with millions of scan matches:
-- **`encode_regions_binary`**: Serializes `/proc/[pid]/maps` region structures into a dense binary byte array with 8-byte aligned addresses and 4-byte ASCII permissions.
+- **`encode_regions_binary`**: Serializes region structures into a dense binary byte array with 8-byte aligned addresses and 4-byte ASCII permissions.
 - **`encode_matches_page_binary`**: Streams paginated scan results to the Android UI using compact fixed-width structures (8 bytes address, 8 bytes start/end, 1 byte type code, 4 bytes permissions, length-prefixed value strings).
+- **`nativeBatchReadWithFreezeBinary`**: Batch-reads typed Address Table values and freeze flags in a single Binder IPC transaction, returning process liveness status alongside each entry.
+- **Session Checkpoints & Multi-Tab Operations**: Native sessions support checkpoints (`nativeSaveSessionCheckpoint`), multi-step undo (`nativeUndoSession`, `nativeGetSessionUndoCount`, `nativeIsSessionSaved`), full tab cloning (`nativeCloneSession`), and selective cross-tab copying (`nativeCopyMatchesToSession`).
 
 ---
 

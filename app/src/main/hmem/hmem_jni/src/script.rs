@@ -818,6 +818,7 @@ pub fn scan_aob_in_regions(
         let criteria = kpm::HmkpmScanCriteria {
             exact: kpm::HmkpmScanCriteriaExact { val: 0, mask: 0 },
         };
+        let scan_flags = scanner::effective_kernel_scan_flags();
         let prepared = scanner::prepare_scan_ranges(regions);
         let mut kernel_ok = true;
 
@@ -833,7 +834,7 @@ pub fn scan_aob_in_regions(
                     kpm::HMKPM_SCAN_TYPE_BYTES,
                     op,
                     1,
-                    0,
+                    scan_flags,
                     criteria,
                     Some(&pat_bytes),
                     mask_bytes.as_deref(),
@@ -2967,12 +2968,17 @@ fn setup_environment(
         )?,
     )?;
 
-    // Hardware Page-Table Region Enumeration (HMKPM v3.0.0 ENUM_REGIONS)
+    // Hardware Page-Table Region Enumeration (HMKPM v3.3.0 ENUM_REGIONS)
     let p_enum = target_pid.clone();
     hmem.set(
         "enum_regions",
         lua.create_function(
-            move |lua_ctx, (writable_only, exec_only): (Option<bool>, Option<bool>)| {
+            move |lua_ctx,
+                  (writable_only, exec_only, accessed_only): (
+                Option<bool>,
+                Option<bool>,
+                Option<bool>,
+            )| {
                 let pid = p_enum.load(Ordering::Relaxed);
                 let mut flags = 0u32;
                 if writable_only.unwrap_or(false) {
@@ -2980,6 +2986,9 @@ fn setup_environment(
                 }
                 if exec_only.unwrap_or(false) {
                     flags |= kpm::HMKPM_ENUM_FLAG_EXEC_ONLY;
+                }
+                if accessed_only.unwrap_or(false) {
+                    flags |= kpm::HMKPM_ENUM_FLAG_ACCESSED_ONLY;
                 }
                 let entries = kpm::enum_regions(pid, flags, 0, 0).map_err(mlua::Error::runtime)?;
                 let out = lua_ctx.create_table()?;
@@ -3162,7 +3171,7 @@ fn setup_environment(
         })?,
     )?;
 
-    // HMKPM v3.1.0 Runtime Telemetry & Feature Discovery
+    // HMKPM v3.3.0 Runtime Telemetry & Feature Discovery
     hmem.set(
         "get_kpm_info",
         lua.create_function(|lua_ctx, ()| {
@@ -3207,6 +3216,14 @@ fn setup_environment(
             t.set(
                 "supports_fsnotify_ctl",
                 (info.features & kpm::HMKPM_FEATURE_FSNOTIFY_CTL) != 0,
+            )?;
+            t.set(
+                "supports_af_filter",
+                (info.features & kpm::HMKPM_FEATURE_AF_FILTER) != 0,
+            )?;
+            t.set(
+                "supports_io_flags",
+                (info.features & kpm::HMKPM_FEATURE_IO_FLAGS) != 0,
             )?;
             Ok(t)
         })?,

@@ -293,4 +293,111 @@
     <string name="oem_compat_dialog_item_battery_title">3. अप्रतिबंधित बैटरी सेवर</string>
     <string name="oem_compat_dialog_item_battery_desc">निरंतर स्कैनिंग के लिए बैटरी सेवर को \"कोई प्रतिबंध नहीं\" पर सेट करें।</string>
     <string name="oem_compat_dialog_dismiss">समझ गया</string>
+
+    <!-- HMKPM v3.1.0 / v3.3.0 Telemetry & Fsnotify Control -->
+    <string name="hmkpm_dialog_feature_scan_ext">विस्तारित स्कैन (मान और कर्सर)</string>
+    <string name="hmkpm_dialog_feature_scan_refine">इन-कर्नेल स्कैन रिफाइनमेंट</string>
+    <string name="hmkpm_dialog_feature_read_chain">इन-कर्नेल पॉइंटर चेन</string>
+    <string name="hmkpm_dialog_feature_enum_regions">हार्डवेयर क्षेत्र गणना</string>
+    <string name="hmkpm_dialog_feature_enum_vmas">नामित VMA गणना (स्तर 2)</string>
+    <string name="hmkpm_dialog_feature_fsnotify">Procfs Fsnotify फ़िल्टर</string>
+    <string name="hmkpm_dialog_feature_fsnotify_ctl">Procfs Fsnotify नियंत्रण</string>
+    <string name="hmkpm_dialog_feature_af_filter">PTE_AF पृष्ठ फ़िल्टरिंग</string>
+    <string name="hmkpm_dialog_feature_io_flags">I/O अनुरोध फ़्लैग (SKIP_UNACCESSED)</string>
+    <string name="hmkpm_dialog_kernel_version">कर्नेल संस्करण</string>
+    <string name="hmkpm_dialog_mmu_geometry">MMU ज्यामिति</string>
+    <string name="hmkpm_dialog_sw_pan_mode">SW PAN मोड</string>
+    <string name="hmkpm_dialog_fsnotify_mode">Fsnotify मोड</string>
+    <string name="hmkpm_dialog_fsnotify_state_attached">संलग्न</string>
+    <string name="hmkpm_dialog_fsnotify_state_standby">स्टैंडबाय</string>
+    <string name="hmkpm_dialog_fsnotify_ctl_title">Procfs Fsnotify नियंत्रण</string>
+    <string name="hmkpm_dialog_fsnotify_mode_off">बंद</string>
+    <string name="hmkpm_dialog_fsnotify_mode_uids">कॉलर UID</string>
+    <string name="hmkpm_dialog_fsnotify_mode_global">वैश्विक</string>
+    <string name="hmkpm_dialog_fsnotify_uids_label">अनुमत UID (%1$d/%2$d)</string>
+    <string name="hmkpm_dialog_fsnotify_uids_empty">कोई कॉलर UID कॉन्फ़िगर नहीं है</string>
+    <string name="hmkpm_dialog_fsnotify_uid_root">UID 0 (Root)</string>
+    <string name="hmkpm_dialog_fsnotify_uid_app">ऐप UID (%1$d)</string>
+    <string name="hmkpm_dialog_fsnotify_clear">साफ़ करें</string>
+    <string name="hmkpm_dialog_fsnotify_select_apps">उपयोगकर्ता ऐप चुनें…</string>
+    <string name="hmkpm_fsnotify_picker_title">कॉलर ऐप चुनें</string>
+    <string name="hmkpm_fsnotify_picker_subtitle">/proc fsnotify अनुमति सूची में ऐप UID जोड़ें</string>
+    <string name="hmkpm_fsnotify_picker_search_placeholder">नाम, पैकेज या UID से खोजें…</string>
+    <string name="hmkpm_fsnotify_picker_show_system">सिस्टम ऐप</string>
+    <string name="hmkpm_fsnotify_picker_limit_reached">अधिकतम %1$d कॉलर UID की सीमा पूरी हुई</string>
+    <string name="hmkpm_fsnotify_picker_empty">कोई मिलते-जुलते ऐप नहीं मिले।</string>
+    <string name="hmkpm_fsnotify_picker_apply">लागू करें (%1$d)</string>
+    <string name="hmkpm_fsnotify_remove_uid_cd">UID हटाएँ</string>
+
+    <!-- Guided Process Banner -->
+    <string name="no_process_banner_title">कोई लक्ष्य प्रक्रिया संलग्न नहीं</string>
+    <string name="no_process_banner_desc">मेमोरी स्कैन या संपादित करने से पहले प्रोसेस टैब में एक चलता हुआ ऐप चुनें।</string>
+    <string name="no_process_banner_action">प्रक्रिया चुनें</string>
+
+    <!-- Operator Explanations & Smart Input -->
+    <string name="memory_menu_value_not_required_placeholder">इस ऑपरेटर के लिए कोई मान आवश्यक नहीं है</string>
+    <string name="memory_menu_op_hint_equal">इनपुट मान के बराबर पतों से मिलान करता है</string>
+    <string name="memory_menu_op_hint_not_equal">इनपुट मान से भिन्न पतों से मिलान करता है</string>
+    <string name="memory_menu_op_hint_greater">इनपुट मान से बड़े पतों से मिलान करता है</string>
+    <string name="memory_menu_op_hint_less">इनपुट मान से छोटे पतों से मिलान करता है</string>
+    <string name="memory_menu_op_hint_greater_equal">इनपुट मान से बड़े या बराबर पतों से मिलान करता है</string>
+    <string name="memory_menu_op_hint_less_equal">इनपुट मान से छोटे या बराबर पतों से मिलान करता है</string>
+    <string name="memory_menu_op_hint_unknown">अगले रिफाइनमेंट में परिवर्तन की तुलना के लिए सभी रेज़िडेंट पते कैप्चर करता है (मान आवश्यक नहीं)</string>
+    <string name="memory_menu_op_hint_increased">पिछले स्कैन के बाद बढ़े हुए मान वाले पतों को रखता है (मान आवश्यक नहीं)</string>
+    <string name="memory_menu_op_hint_decreased">पिछले स्कैन के बाद घटे हुए मान वाले पतों को रखता है (मान आवश्यक नहीं)</string>
+    <string name="memory_menu_op_hint_changed">पिछले स्कैन के बाद बदले हुए मान वाले पतों को रखता है (मान आवश्यक नहीं)</string>
+    <string name="memory_menu_op_hint_unchanged">जिन पतों का मान समान रहा उन्हें रखता है (मान आवश्यक नहीं)</string>
+    <string name="memory_menu_op_hint_increased_by">दर्ज किए गए अंतर से ठीक बढ़ने वाले पतों को रखता है</string>
+    <string name="memory_menu_op_hint_decreased_by">दर्ज किए गए अंतर से ठीक घटने वाले पतों को रखता है</string>
+
+    <!-- Checkpoints, Undo, Copy to Tab, Multi-Select & Pagination -->
+    <string name="memory_menu_save_checkpoint_button">सहेजें</string>
+    <string name="memory_menu_checkpoint_saved_button">सहेजा गया ✓</string>
+    <string name="memory_menu_checkpoint_saved_snackbar">खोज चेकपॉइंट सहेजा गया। पूर्ववत करें से इस स्थिति पर लौट सकते हैं।</string>
+    <string name="memory_menu_undo_button">पूर्ववत</string>
+    <string name="memory_menu_undo_button_with_count">पूर्ववत (%1$d)</string>
+    <string name="memory_menu_undo_restored_snackbar">पिछला रिफाइनमेंट बहाल हुआ (%1$d परिणाम)</string>
+    <string name="memory_menu_copy_to_tab_button">टैब में</string>
+    <string name="memory_menu_copy_to_tab_dialog_title">खोज टैब में परिणाम कॉपी करें</string>
+    <string name="memory_menu_copy_to_tab_dialog_desc_all">समानांतर रिफाइनमेंट के लिए वर्तमान खोज के सभी %1$d परिणाम दूसरे टैब में क्लोन करें।</string>
+    <string name="memory_menu_copy_to_tab_dialog_desc_items">चयनित %1$d परिणामों को नए या मौजूदा खोज टैब में कॉपी करें।</string>
+    <string name="memory_menu_copy_to_new_tab_option">+ नया खोज टैब</string>
+    <string name="memory_menu_copy_to_new_tab_subtitle">इन परिणामों के साथ एक नया स्वतंत्र खोज टैब बनाता है</string>
+    <string name="memory_menu_copy_to_existing_tab_option">%1$s (%2$d परिणाम)</string>
+    <string name="memory_menu_copy_to_existing_tab_subtitle">मौजूदा पतों की डुप्लिकेट बनाए बिना इस टैब में मर्ज करता है</string>
+    <string name="memory_menu_copied_to_tab_snackbar">परिणाम %1$s में कॉपी किए गए</string>
+    <string name="memory_menu_copy_item_to_tab_cd">परिणाम को दूसरे खोज टैब में कॉपी करें</string>
+    <string name="memory_menu_select_mode_button">चुनें</string>
+    <string name="memory_menu_select_mode_cancel">पूर्ण</string>
+    <string name="memory_menu_select_all_visible">सभी</string>
+    <string name="memory_menu_selected_count_label">%1$d चयनित</string>
+    <string name="memory_menu_send_selected_to_editor">एडिटर में</string>
+    <string name="memory_menu_added_selected_to_address_table_snackbar">%1$d चयनित परिणाम पता तालिका में जोड़े गए।</string>
+    <string name="memory_menu_load_more_button">और लोड करें (+%1$d) • %2$d / %3$d दिख रहे हैं</string>
+    <string name="memory_menu_step_badge">चरण %1$d</string>
+    <string name="memory_menu_checkpoints_badge">%1$d सहेजे गए</string>
+    <string name="memory_menu_previous_value_badge">पिछला: %1$s</string>
+
+    <!-- Friendly Scan Errors & Editor Ergonomics -->
+    <string name="memory_menu_friendly_error_empty_input">चयनित ऑपरेटर के लिए खोज मान दर्ज करें, या कोई सापेक्ष/अज्ञात ऑपरेटर चुनें।</string>
+    <string name="memory_menu_friendly_error_invalid_number">मान \"%1$s\" चयनित डेटा प्रकार (%2$s) के लिए मान्य नहीं है। सिंटैक्स उदाहरणों के लिए (?) पर टैप करें।</string>
+    <string name="memory_menu_friendly_error_scan_failed">मेमोरी स्कैन पूरा नहीं हो सका। जांचें कि लक्ष्य प्रक्रिया चल रही है और HMKPM सक्रिय है।</string>
+    <string name="memory_menu_friendly_error_no_process">कोई लक्ष्य प्रक्रिया संलग्न नहीं है। पहले प्रोसेस टैब में एक ऐप चुनें।</string>
+    <string name="memory_menu_friendly_error_process_stopped">संलग्न प्रक्रिया अब नहीं चल रही है। प्रोसेस टैब में फिर से संलग्न करें।</string>
+    <string name="memory_menu_friendly_error_hmkpm_unavailable">HMKPM कर्नेल मॉड्यूल उपलब्ध नहीं है या संपर्क नहीं हो सका।</string>
+    <string name="memory_menu_friendly_error_goto_failed">पता अभिव्यक्ति \"%1$s\" हल नहीं हो सकी। हेक्स पता, मॉड्यूल नाम या पॉइंटर सिंटैक्स जांचें।</string>
+    <string name="address_table_header_actions">क्रियाएँ</string>
+    <string name="address_table_edit_hint">संपादित करने के लिए पंक्ति या मान पर टैप करें</string>
+    <string name="address_table_delete_item_cd">पता हटाएँ</string>
+
+    <!-- Bundled HMKPM Module Export & Kernel Scan Flags -->
+    <string name="hmkpm_export_card_title">HMKPM मॉड्यूल (v%1$s)</string>
+    <string name="hmkpm_export_card_missing_desc">KernelPatch, APatch या KPM-Manager में इंस्टॉल करने के लिए बंडल किया गया v%1$s .kpm मॉड्यूल आंतरिक स्टोरेज में निर्यात करें।</string>
+    <string name="hmkpm_export_card_mismatch_desc">HMKPM v%1$s पर पिन किया गया। नेटिव इंजन ABI से मेल खाने के लिए बंडल किया गया .kpm मॉड्यूल निर्यात और लोड करें।</string>
+    <string name="hmkpm_export_card_ready_desc">बंडल किया गया HMKPM v%1$s मॉड्यूल तैयार है। पुनः इंस्टॉल के लिए आवश्यकता हो तो कॉपी निर्यात करें।</string>
+    <string name="hmkpm_export_button">.kpm निर्यात करें</string>
+    <string name="hmkpm_export_success">%1$s को आंतरिक स्टोरेज में निर्यात किया गया।</string>
+    <string name="hmkpm_export_error">.kpm मॉड्यूल निर्यात करने में विफल: %1$s</string>
+    <string name="hunt_settings_kernel_low_contention">कम-विवाद लॉक</string>
+    <string name="hunt_settings_kernel_skip_unaccessed">अप्रयुक्त पृष्ठ छोड़ें (PTE_AF)</string>
 </resources>

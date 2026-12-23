@@ -290,4 +290,111 @@
     <string name="oem_compat_dialog_item_battery_title">3. バッテリー制限なし</string>
     <string name="oem_compat_dialog_item_battery_desc">継続的なスキャンのために、バッテリーセーバーを「制限なし」に設定してください。</string>
     <string name="oem_compat_dialog_dismiss">了解</string>
+
+    <!-- HMKPM v3.1.0 / v3.3.0 Telemetry & Fsnotify Control -->
+    <string name="hmkpm_dialog_feature_scan_ext">拡張スキャン（値とカーソル）</string>
+    <string name="hmkpm_dialog_feature_scan_refine">カーネル内スキャン絞り込み</string>
+    <string name="hmkpm_dialog_feature_read_chain">カーネル内ポインタチェーン</string>
+    <string name="hmkpm_dialog_feature_enum_regions">ハードウェア領域列挙</string>
+    <string name="hmkpm_dialog_feature_enum_vmas">名前付き VMA 列挙（レイヤー 2）</string>
+    <string name="hmkpm_dialog_feature_fsnotify">Procfs Fsnotify フィルタ</string>
+    <string name="hmkpm_dialog_feature_fsnotify_ctl">Procfs Fsnotify 制御</string>
+    <string name="hmkpm_dialog_feature_af_filter">PTE_AF ページフィルタ</string>
+    <string name="hmkpm_dialog_feature_io_flags">I/O リクエストフラグ (SKIP_UNACCESSED)</string>
+    <string name="hmkpm_dialog_kernel_version">カーネルバージョン</string>
+    <string name="hmkpm_dialog_mmu_geometry">MMU 構成</string>
+    <string name="hmkpm_dialog_sw_pan_mode">SW PAN モード</string>
+    <string name="hmkpm_dialog_fsnotify_mode">Fsnotify モード</string>
+    <string name="hmkpm_dialog_fsnotify_state_attached">接続済み</string>
+    <string name="hmkpm_dialog_fsnotify_state_standby">待機中</string>
+    <string name="hmkpm_dialog_fsnotify_ctl_title">Procfs Fsnotify 制御</string>
+    <string name="hmkpm_dialog_fsnotify_mode_off">オフ</string>
+    <string name="hmkpm_dialog_fsnotify_mode_uids">呼び出し元 UID</string>
+    <string name="hmkpm_dialog_fsnotify_mode_global">グローバル</string>
+    <string name="hmkpm_dialog_fsnotify_uids_label">許可 UID (%1$d/%2$d)</string>
+    <string name="hmkpm_dialog_fsnotify_uids_empty">呼び出し元 UID は未設定です</string>
+    <string name="hmkpm_dialog_fsnotify_uid_root">UID 0 (Root)</string>
+    <string name="hmkpm_dialog_fsnotify_uid_app">アプリ UID (%1$d)</string>
+    <string name="hmkpm_dialog_fsnotify_clear">クリア</string>
+    <string name="hmkpm_dialog_fsnotify_select_apps">ユーザーアプリを選択…</string>
+    <string name="hmkpm_fsnotify_picker_title">呼び出し元アプリを選択</string>
+    <string name="hmkpm_fsnotify_picker_subtitle">/proc fsnotify 許可リストにアプリ UID を追加</string>
+    <string name="hmkpm_fsnotify_picker_search_placeholder">アプリ名・パッケージ・UID で検索…</string>
+    <string name="hmkpm_fsnotify_picker_show_system">システムアプリ</string>
+    <string name="hmkpm_fsnotify_picker_limit_reached">呼び出し元 UID の上限 (%1$d) に達しました</string>
+    <string name="hmkpm_fsnotify_picker_empty">一致するアプリが見つかりません。</string>
+    <string name="hmkpm_fsnotify_picker_apply">適用 (%1$d)</string>
+    <string name="hmkpm_fsnotify_remove_uid_cd">UID を削除</string>
+
+    <!-- Guided Process Banner -->
+    <string name="no_process_banner_title">対象プロセスが未接続です</string>
+    <string name="no_process_banner_desc">スキャンや編集の前に、プロセスタブで実行中のアプリを選択してください。</string>
+    <string name="no_process_banner_action">プロセスを選択</string>
+
+    <!-- Operator Explanations & Smart Input -->
+    <string name="memory_menu_value_not_required_placeholder">この演算子では値の入力は不要です</string>
+    <string name="memory_menu_op_hint_equal">入力値と等しいアドレスに一致</string>
+    <string name="memory_menu_op_hint_not_equal">入力値と異なるアドレスに一致</string>
+    <string name="memory_menu_op_hint_greater">入力値より大きいアドレスに一致</string>
+    <string name="memory_menu_op_hint_less">入力値より小さいアドレスに一致</string>
+    <string name="memory_menu_op_hint_greater_equal">入力値以上のアドレスに一致</string>
+    <string name="memory_menu_op_hint_less_equal">入力値以下のアドレスに一致</string>
+    <string name="memory_menu_op_hint_unknown">次回の絞り込みで変化を比較するため全常駐アドレスを記録（値不要）</string>
+    <string name="memory_menu_op_hint_increased">前回スキャンより値が増加したアドレスを保持（値不要）</string>
+    <string name="memory_menu_op_hint_decreased">前回スキャンより値が減少したアドレスを保持（値不要）</string>
+    <string name="memory_menu_op_hint_changed">前回スキャンから値が変化したアドレスを保持（値不要）</string>
+    <string name="memory_menu_op_hint_unchanged">値が変化しなかったアドレスを保持（値不要）</string>
+    <string name="memory_menu_op_hint_increased_by">入力した差分だけ正確に増加したアドレスを保持</string>
+    <string name="memory_menu_op_hint_decreased_by">入力した差分だけ正確に減少したアドレスを保持</string>
+
+    <!-- Checkpoints, Undo, Copy to Tab, Multi-Select & Pagination -->
+    <string name="memory_menu_save_checkpoint_button">状態保存</string>
+    <string name="memory_menu_checkpoint_saved_button">保存済み ✓</string>
+    <string name="memory_menu_checkpoint_saved_snackbar">検索チェックポイントを保存しました。「元に戻す」でこの状態に戻れます。</string>
+    <string name="memory_menu_undo_button">元に戻す</string>
+    <string name="memory_menu_undo_button_with_count">元に戻す (%1$d)</string>
+    <string name="memory_menu_undo_restored_snackbar">前回の絞り込みを復元しました（%1$d 件）</string>
+    <string name="memory_menu_copy_to_tab_button">タブへ</string>
+    <string name="memory_menu_copy_to_tab_dialog_title">結果を検索タブへコピー</string>
+    <string name="memory_menu_copy_to_tab_dialog_desc_all">現在の全 %1$d 件の結果を別のタブへ複製して並列で絞り込みます。</string>
+    <string name="memory_menu_copy_to_tab_dialog_desc_items">選択した %1$d 件の結果を新規または既存の検索タブへコピーします。</string>
+    <string name="memory_menu_copy_to_new_tab_option">+ 新規検索タブ</string>
+    <string name="memory_menu_copy_to_new_tab_subtitle">これらの結果で独立した新規タブを作成します</string>
+    <string name="memory_menu_copy_to_existing_tab_option">%1$s (%2$d 件)</string>
+    <string name="memory_menu_copy_to_existing_tab_subtitle">既存アドレスを重複させずにこのタブへ統合します</string>
+    <string name="memory_menu_copied_to_tab_snackbar">結果を %1$s にコピーしました</string>
+    <string name="memory_menu_copy_item_to_tab_cd">結果を別の検索タブへコピー</string>
+    <string name="memory_menu_select_mode_button">選択</string>
+    <string name="memory_menu_select_mode_cancel">完了</string>
+    <string name="memory_menu_select_all_visible">すべて</string>
+    <string name="memory_menu_selected_count_label">%1$d 件選択</string>
+    <string name="memory_menu_send_selected_to_editor">エディタへ</string>
+    <string name="memory_menu_added_selected_to_address_table_snackbar">選択した %1$d 件をアドレス表に追加しました。</string>
+    <string name="memory_menu_load_more_button">さらに読み込む (+%1$d) • %2$d / %3$d 件表示中</string>
+    <string name="memory_menu_step_badge">ステップ %1$d</string>
+    <string name="memory_menu_checkpoints_badge">%1$d 件保存</string>
+    <string name="memory_menu_previous_value_badge">前回: %1$s</string>
+
+    <!-- Friendly Scan Errors & Editor Ergonomics -->
+    <string name="memory_menu_friendly_error_empty_input">選択中の演算子に検索値を入力するか、相対/不明演算子を選択してください。</string>
+    <string name="memory_menu_friendly_error_invalid_number">値「%1$s」は選択したデータ型 (%2$s) に対して無効です。(?) をタップして構文例を確認してください。</string>
+    <string name="memory_menu_friendly_error_scan_failed">メモリスキャンを完了できませんでした。対象プロセスが実行中で HMKPM が有効か確認してください。</string>
+    <string name="memory_menu_friendly_error_no_process">対象プロセスが未接続です。先にプロセスタブでアプリを選択してください。</string>
+    <string name="memory_menu_friendly_error_process_stopped">接続中のプロセスは終了しています。プロセスタブで再接続してください。</string>
+    <string name="memory_menu_friendly_error_hmkpm_unavailable">HMKPM カーネルモジュールが利用できないか応答しません。</string>
+    <string name="memory_menu_friendly_error_goto_failed">アドレス式「%1$s」を解決できませんでした。16 進アドレス・モジュール名・ポインタ構文を確認してください。</string>
+    <string name="address_table_header_actions">操作</string>
+    <string name="address_table_edit_hint">行または値をタップして編集</string>
+    <string name="address_table_delete_item_cd">アドレスを削除</string>
+
+    <!-- Bundled HMKPM Module Export & Kernel Scan Flags -->
+    <string name="hmkpm_export_card_title">HMKPM モジュール (v%1$s)</string>
+    <string name="hmkpm_export_card_missing_desc">KernelPatch・APatch・KPM-Manager で導入するため、同梱の v%1$s .kpm モジュールを内部ストレージへ出力します。</string>
+    <string name="hmkpm_export_card_mismatch_desc">HMKPM v%1$s に固定されています。ネイティブ ABI と一致させるため同梱の .kpm モジュールを出力して読み込んでください。</string>
+    <string name="hmkpm_export_card_ready_desc">同梱の HMKPM v%1$s モジュールは準備完了です。再インストール用にコピーを出力できます。</string>
+    <string name="hmkpm_export_button">.kpm を出力</string>
+    <string name="hmkpm_export_success">%1$s を内部ストレージへ出力しました。</string>
+    <string name="hmkpm_export_error">.kpm モジュールの出力に失敗しました: %1$s</string>
+    <string name="hunt_settings_kernel_low_contention">低競合ロック</string>
+    <string name="hunt_settings_kernel_skip_unaccessed">未アクセス頁をスキップ (PTE_AF)</string>
 </resources>

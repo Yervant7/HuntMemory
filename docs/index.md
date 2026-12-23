@@ -4,7 +4,7 @@
 [![Platform](https://img.shields.io/badge/Platform-Android%2010%2B%20(API%2029%2B)-green.svg)](https://developer.android.com)
 [![Architecture](https://img.shields.io/badge/Architecture-ARM64%20Only-orange.svg)](https://developer.arm.com)
 [![Rust](https://img.shields.io/badge/Rust-Edition%202024-black.svg?logo=rust)](https://www.rust-lang.org)
-[![Kotlin](https://img.shields.io/badge/Kotlin-2.x-purple.svg?logo=kotlin)](https://kotlinlang.org)
+[![Kotlin](https://img.shields.io/badge/Kotlin-2.5-purple.svg?logo=kotlin)](https://kotlinlang.org)
 [![Jetpack Compose](https://img.shields.io/badge/UI-Jetpack%20Compose-4285F4.svg?logo=jetpackcompose)](https://developer.android.com/jetpack/compose)
 
 **HuntMemory (HMem)** is a high-performance process memory editor and scanner designed exclusively for **Android 10+ (API 29+)** on **ARM64 (`arm64-v8a` / `aarch64-linux-android`)**.
@@ -53,7 +53,7 @@ The project pairs a modern **Jetpack Compose** floating overlay UI with an ultra
 
     ---
 
-    Prerequisites, Android NDK 29+ setup, Rust 2024 `cargo-ndk` compilation, Gradle automation, and troubleshooting.
+    Prerequisites, Android NDK 30+ setup, Rust 2024 `cargo-ndk` compilation, Gradle automation, and troubleshooting.
 
     [:octicons-arrow-right-24: Read Build Guide](building.md)
 
@@ -92,14 +92,14 @@ graph TD
     end
 
     subgraph Root_Space ["Root Service (Userspace - UID 0 via libsu)"]
-        RS["HMemService (RootService AIDL)"]
+        RS["HMemService (RootService AIDL + UID Auth)"]
         NB["NativeBridge (JNI @FastNative)"]
         subgraph Rust_Engine ["Rust Engine (libhmem_jni.so)"]
-            SCAN["Scanner (ARM NEON SIMD)"]
+            SCAN["Scanner (ARM NEON SIMD + Kernel)"]
             EDIT["Editor & FreezeEngine (Worker Thread)"]
             SCRIPT["Lua 5.4 Engine (mlua + hmem.* API)"]
-            MAPS["Maps Streaming Parser & V2P Inspector"]
-            KPMC["HMKPM Client (Zero-Copy Kernel Interface)"]
+            MAPS["VMA / Maps Parser & V2P Inspector"]
+            KPMC["HMKPM Client (v3.3.0 Kernel Interface)"]
         end
     end
 
@@ -125,12 +125,14 @@ graph TD
 
 ## ✨ Key Features
 
-- 🎯 **SIMD-Accelerated Memory Scanning**:
+- 🎯 **SIMD-Accelerated & In-Kernel Memory Scanning**:
     - **ARM NEON Intrinsics**: Vectorized memory evaluation processing up to 16 bytes per cycle.
+    - **In-Kernel MMU Scan & Opt-In Flags**: Switch between `Rust NEON SIMD`, `Kernel Direct (HMKPM)`, and `Auto`, with opt-in `LOW_CONTENTION` locking and `PTE_AF` `SKIP_UNACCESSED` filtering on HMKPM v3.3.0.
     - **Multi-Type & Auto Scan**: Search across multiple integer and floating-point types (`Byte`, `Short`, `Int`, `Long`, `Float`, `Double`, `Float16`) simultaneously.
     - **Array of Bytes (AoB) Signature Scan**: Discover complex byte sequences with wildcard masks (`?`, `??`, `*`).
     - **Range & Group Scanning**: Locate values within bounds or discover structured variables grouped closely in memory (`spec:distance`).
     - **Unknown & Differential Scans**: Track dynamic values with *Increased*, *Decreased*, *Changed*, *Unchanged*, and delta filters.
+    - **Session Checkpoints, Undo & Multi-Tab Workflows**: Save checkpoints, undo refinements, clone/copy matches across search tabs, and paginate over compact binary IPC buffers.
 
 - 📜 **Lua 5.4 Scripting & Canvas Overlay**:
     - **Native `hmem.*` & `canvas.*` API**: Sandboxed Lua 5.4 scripting for automated memory scans, batch editing, and pointer traversal.
@@ -141,9 +143,10 @@ graph TD
     - **XOR-Keypair Decoding**: Native scanning and editing for XOR-encoded obscured types (`ObscuredInt`, `ObscuredFloat`, `ObscuredDouble`, `ObscuredLong`).
     - **BigDouble / Scientific Structs**: Parse and modify scientific mantissa/exponent structures used by incremental engines (`BreakInfinity` / `Decimal`).
 
-- 🗺️ **Comprehensive Memory Region Filtering**:
+- 🗺️ **Comprehensive Memory Region Filtering & HMKPM v3.3.0 Controls**:
+    - Prefers Layer 2 BTF-gated kernel VMA enumeration (`HMKPM_MAGIC_ENUM_VMAS`), falling back to the streaming `/proc/<pid>/maps` parser and Layer 1 hardware page-table enumeration (`HMKPM_MAGIC_ENUM_REGIONS`).
     - Automatically classifies memory mappings: `Anonymous [A]`, `C++ Alloc [CA]`, `C++ BSS [CB]`, `C++ Data [CD]`, `C++ Heap [CH]`, `Java Heap [JH]`, `Stack [S]`, `Ashmem [AS]`, `Native Libraries [NL]`, and `Files [F]`.
-    - Zero-FD V2P page residency verification (`HMKPM_MAGIC_V2P_BATCH`) and hugepage coalescing.
+    - Zero-FD V2P page residency verification (`HMKPM_MAGIC_V2P_BATCH`), hugepage coalescing, Lockless read-only mode handling, bundled `.kpm` export, and runtime `/proc` `fsnotify` mode/caller-UID controls (lazy attach-once).
 
 - ✏️ **Real-Time Memory Editing & Freeze Engine**:
     - Single and batch memory writing with physical RAM page validation.

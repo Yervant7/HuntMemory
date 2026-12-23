@@ -264,12 +264,16 @@
     <string name="hmkpm_dialog_feature_enum_vmas">Named VMA Enumeration (Layer 2)</string>
     <string name="hmkpm_dialog_feature_fsnotify">Procfs Fsnotify Filter</string>
     <string name="hmkpm_dialog_feature_fsnotify_ctl">Procfs Fsnotify Control</string>
+    <string name="hmkpm_dialog_feature_af_filter">PTE_AF Page Filtering</string>
+    <string name="hmkpm_dialog_feature_io_flags">I/O Request Flags (SKIP_UNACCESSED)</string>
     <string name="hmkpm_dialog_feature_lockless">Lockless Safety Guard</string>
     <string name="hmkpm_dialog_mmap_offset">mmap_lock Offset</string>
     <string name="hmkpm_dialog_kernel_version">Kernel Version</string>
     <string name="hmkpm_dialog_mmu_geometry">MMU Geometry</string>
     <string name="hmkpm_dialog_sw_pan_mode">SW PAN Mode</string>
     <string name="hmkpm_dialog_fsnotify_mode">Fsnotify Mode</string>
+    <string name="hmkpm_dialog_fsnotify_state_attached">attached</string>
+    <string name="hmkpm_dialog_fsnotify_state_standby">standby</string>
     <string name="hmkpm_dialog_fsnotify_ctl_title">Procfs Fsnotify Control</string>
     <string name="hmkpm_dialog_fsnotify_mode_off">Off</string>
     <string name="hmkpm_dialog_fsnotify_mode_uids">Caller UIDs</string>
@@ -393,4 +397,6 @@
     <string name="hmkpm_export_button">Export .kpm</string>
     <string name="hmkpm_export_success">Exported %1$s to internal storage.</string>
     <string name="hmkpm_export_error">Failed to export .kpm module: %1$s</string>
+    <string name="hunt_settings_kernel_low_contention">Low-contention lock</string>
+    <string name="hunt_settings_kernel_skip_unaccessed">Skip unaccessed (PTE_AF)</string>
 </resources>

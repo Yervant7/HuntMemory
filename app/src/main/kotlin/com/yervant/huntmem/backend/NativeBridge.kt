@@ -46,6 +46,10 @@ object NativeBridge {
     const val FSNOTIFY_MODE_GLOBAL = 1
     const val FSNOTIFY_MODE_CALLER_UIDS = 2
     const val FSNOTIFY_MAX_UIDS = 16
+    const val KERNEL_SCAN_FLAG_SKIP_UNACCESSED = 1 shl 3
+    const val KERNEL_SCAN_FLAG_LOW_CONTENTION = 1 shl 4
+    const val KERNEL_SCAN_FLAGS_MASK =
+        KERNEL_SCAN_FLAG_SKIP_UNACCESSED or KERNEL_SCAN_FLAG_LOW_CONTENTION
     @Volatile
     private var isLibraryLoaded = false
 
@@ -189,6 +193,8 @@ object NativeBridge {
         val supportsFsnotifyFilter: Boolean = false,
         val supportsEnumVmas: Boolean = false,
         val supportsFsnotifyCtl: Boolean = false,
+        val supportsAfFilter: Boolean = false,
+        val supportsIoFlags: Boolean = false,
         val error: String? = null
     )
 
@@ -299,7 +305,9 @@ object NativeBridge {
                         supportsScanExt = obj.optBoolean("supports_scan_ext", false),
                         supportsFsnotifyFilter = obj.optBoolean("supports_fsnotify_filter", false),
                         supportsEnumVmas = obj.optBoolean("supports_enum_vmas", false),
-                        supportsFsnotifyCtl = obj.optBoolean("supports_fsnotify_ctl", false)
+                        supportsFsnotifyCtl = obj.optBoolean("supports_fsnotify_ctl", false),
+                        supportsAfFilter = obj.optBoolean("supports_af_filter", false),
+                        supportsIoFlags = obj.optBoolean("supports_io_flags", false)
                     )
                 }
             }
@@ -1293,6 +1301,34 @@ object NativeBridge {
         return if (s != null) {
             try {
                 s.nativeGetScanEngineMode()
+            } catch (_: Exception) {
+                0
+            }
+        } else {
+            0
+        }
+    }
+
+    @FastNative
+    external fun nativeSetKernelScanFlags(flags: Int)
+
+    fun setKernelScanFlags(flags: Int) {
+        val s = HMemServiceConnection.service
+        if (s != null) {
+            try {
+                s.nativeSetKernelScanFlags(flags and KERNEL_SCAN_FLAGS_MASK)
+            } catch (_: Exception) {}
+        }
+    }
+
+    @FastNative
+    external fun nativeGetKernelScanFlags(): Int
+
+    fun getKernelScanFlags(): Int {
+        val s = HMemServiceConnection.service
+        return if (s != null) {
+            try {
+                s.nativeGetKernelScanFlags()
             } catch (_: Exception) {
                 0
             }

@@ -1,4 +1,4 @@
-# HMKPM Kernel Protocol Specification (v3.1.0)
+# HMKPM Kernel Protocol Specification (v3.3.0)
 
 **HMKPM (HuntMemory KernelPatch Module)** is a kernel-space extension for the **KernelPatch** framework on **ARM64 Android**. It provides direct virtual memory I/O, page-table inspection, hardware region enumeration, optional BTF-gated VMA enumeration, batched pointer-chain resolution, `/proc` fsnotify filter control, and in-kernel memory scanning by walking the target task's MMU page tables (`task->mm->pgd`) directly.
 
@@ -46,7 +46,7 @@ pub struct HmkpmVersionInfo {
     pub struct_size: u32,       // Offset 0x08: sizeof == 80
     pub version_code: u32,      // Offset 0x0C: (major << 16) | (minor << 8) | patch
     pub version_major: u16,     // Offset 0x10: Major version (3)
-    pub version_minor: u16,     // Offset 0x12: Minor version (1)
+    pub version_minor: u16,     // Offset 0x12: Minor version (3)
     pub version_patch: u16,     // Offset 0x14: Patch version (0)
     pub is_lockless: u8,        // Offset 0x16: 1 if running in lockless read-only mode
     pub lock_source: u8,        // Offset 0x17: 0=lockless, 1=btf, 2=gki_validated, 3=disasm_legacy
@@ -57,9 +57,9 @@ pub struct HmkpmVersionInfo {
     pub tbi0: u8,               // Offset 0x25: 1 if TCR_EL1.TBI0 is active
     pub sw_pan_mode: u8,        // Offset 0x26: 0=off, 1=kernel_uaccess, 2=manual_ttbr0
     pub fsnotify_mode: u8,      // Offset 0x27: 0=off, 1=global, 2=caller_uids
-    pub features: u64,          // Offset 0x28: Active HMKPM_FEATURE_* bitmask (bits 0..13)
+    pub features: u64,          // Offset 0x28: Active HMKPM_FEATURE_* bitmask (bits 0..15)
     pub reserved: [u64; 2],     // Offset 0x30: Reserved (zeroed)
-    pub version_str: [u8; 16],  // Offset 0x40: NUL-terminated version string ("3.1.0")
+    pub version_str: [u8; 16],  // Offset 0x40: NUL-terminated version string ("3.3.0")
 }
 ```
 
@@ -69,7 +69,7 @@ pub struct HmkpmVersionInfo {
 #[repr(C, align(8))]
 pub struct HmkpmReq {
     pub pid: i32,    // Offset 0x00: Target process PID
-    pub _pad: u32,   // Offset 0x04: 4-byte explicit padding
+    pub flags: u32,  // Offset 0x04: HMKPM_IO_FLAG_* (bit 0 = SKIP_UNACCESSED)
     pub addr: u64,   // Offset 0x08: 64-bit target virtual address
     pub size: u64,   // Offset 0x10: Number of bytes to read/write
 }
@@ -81,7 +81,7 @@ pub struct HmkpmReq {
 #[repr(C, align(8))]
 pub struct HmkpmBatchHdr {
     pub pid: i32,        // Offset 0x00: Target process PID
-    pub _pad: u32,       // Offset 0x04: Padding
+    pub flags: u32,      // Offset 0x04: HMKPM_IO_FLAG_* (bit 0 = SKIP_UNACCESSED)
     pub count: u64,      // Offset 0x08: Number of batch entries
     pub data_total: u64, // Offset 0x10: Total data buffer length in bytes
 }
@@ -107,7 +107,7 @@ pub struct HmkpmV2pHdr {
 pub struct HmkpmV2pEntry {
     pub va: u64,         // Offset 0x00: Target virtual address
     pub pa: u64,         // Offset 0x08: Resolved physical address (output)
-    pub flags: u32,      // Offset 0x10: HMKPM_PAGE_FLAG_{PRESENT,RO,DIRTY,BLOCK}
+    pub flags: u32,      // Offset 0x10: HMKPM_PAGE_FLAG_{PRESENT,RO,DIRTY,BLOCK,ACCESSED}
     pub page_size: u32,  // Offset 0x14: Hardware leaf span size (4 KiB, 16 KiB, 2 MiB, etc.)
 }
 ```
@@ -121,7 +121,7 @@ pub struct HmkpmScanHdr {
     pub scan_type: u8,            // Offset 0x04: I8..U64, F32, F64, BYTES
     pub op: u8,                   // Offset 0x05: EXACT, RANGE, MASK, NEQ, NOT_RANGE
     pub align: u8,                // Offset 0x06: 0 (natural) or 1/2/4/8
-    pub flags: u8,                // Offset 0x07: COUNT_ALL | WITH_VALUES | RESUME
+    pub flags: u8,                // Offset 0x07: COUNT_ALL | WITH_VALUES | RESUME | SKIP_UNACCESSED | LOW_CONTENTION
     pub range_count: u32,         // Offset 0x08
     pub max_matches: u32,         // Offset 0x0C
     pub pattern_len: u64,         // Offset 0x10
@@ -168,6 +168,14 @@ Contiguous buffer layout:
 `[ HmkpmFsnotifyCtl (88B) ]`
 
 Supports `GET_STATUS`, `SET_MODE` (`off`, `global`, `caller_uids`), `ADD_UID`, `DEL_UID`, `CLEAR_UIDS`, and atomic `SET_UIDS` for up to 16 caller UIDs (`0xFFFF_FFFF` sentinel).
+
+With lazy attach-once in v3.3.0, `HMKPM_FEATURE_FSNOTIFY_FILTER` and `HMKPM_FEATURE_FSNOTIFY_CTL` reflect kernel filter availability rather than active hook attachment. In initial `off` mode, `hooked` is `0` (standby) until the first transition to `global` or `caller_uids`, which installs the `fsnotify` hook on demand (and may return `-EIO` or `-EBUSY`).
+
+### 11. v3.3.0 Feature Bits & Opt-In Flags
+
+- `HMKPM_FEATURE_AF_FILTER` (`1 << 14`): Opt-in `PTE_AF` (`HMKPM_PAGE_FLAG_ACCESSED = 1 << 4`) filtering across `V2P_BATCH`, `SCAN_KERNEL` (`HMKPM_SCAN_FLAG_SKIP_UNACCESSED = 1 << 3`), `SCAN_REFINE` (`HMKPM_REFINE_FLAG_SKIP_UNACCESSED = 1 << 1`), `READ_CHAIN` (`HMKPM_CHAIN_FLAG_SKIP_UNACCESSED = 1 << 2`), and `ENUM_REGIONS` (`HMKPM_ENUM_FLAG_ACCESSED_ONLY = 1 << 2`).
+- `HMKPM_SCAN_FLAG_LOW_CONTENTION` (`1 << 4`): Releases `mmap_read_lock(mm)` after each 512-byte slice copy and performs matching and match flushes outside the lock.
+- `HMKPM_FEATURE_IO_FLAGS` (`1 << 15`): Enables `HMKPM_IO_FLAG_SKIP_UNACCESSED` (`1 << 0`) on `HmkpmReq.flags` and `HmkpmBatchHdr.flags`.
 
 ---
 

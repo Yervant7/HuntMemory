@@ -203,15 +203,15 @@ local b64_bytes = hmem.b64_decode(b64_str)
 
 ---
 
-### HMKPM v3.1.0 Telemetry, VMA Enumeration & `/proc` fsnotify Control
+### HMKPM v3.3.0 Telemetry, VMA Enumeration & `/proc` fsnotify Control
 
 ```lua
 -- Inspect live HMKPM version, telemetry, and active feature flags
 local kpm = hmem.get_kpm_info()
-print("HMKPM v" .. kpm.version .. " lockless=" .. tostring(kpm.is_lockless) .. " vmas=" .. tostring(kpm.supports_enum_vmas))
+print("HMKPM v" .. kpm.version .. " lockless=" .. tostring(kpm.is_lockless) .. " af_filter=" .. tostring(kpm.supports_af_filter) .. " io_flags=" .. tostring(kpm.supports_io_flags))
 
--- Layer 1: Hardware page-table region enumeration (writable_only, exec_only)
-local hw_regions = hmem.enum_regions(true, false)
+-- Layer 1: Hardware page-table region enumeration (writable_only, exec_only, accessed_only)
+local hw_regions = hmem.enum_regions(true, false, false)
 
 -- Layer 2: BTF-gated named VMA enumeration (writable_only, exec_only, file_only, anon_only)
 local file_vmas = hmem.enum_vmas(false, false, true, false)
@@ -219,7 +219,7 @@ for _, vma in ipairs(file_vmas) do
     print(string.format("0x%X-0x%X %s %s", vma.start, vma["end"], vma.permissions, vma.name))
 end
 
--- Runtime /proc fsnotify filter control (off | global | uids)
+-- Runtime /proc fsnotify filter control (off | global | uids; lazy attach-once: hooked=false in initial standby off mode)
 local fsn = hmem.fsnotify_status()
 print("fsnotify hooked=" .. tostring(fsn.hooked) .. " mode=" .. fsn.mode)
 hmem.fsnotify_set_uids({ 0 })

@@ -290,4 +290,111 @@
     <string name="oem_compat_dialog_item_battery_title">3. 省电策略无限制</string>
     <string name="oem_compat_dialog_item_battery_desc">将省电策略设置为“无限制”以保证扫描持续运行。</string>
     <string name="oem_compat_dialog_dismiss">知道了</string>
+
+    <!-- HMKPM v3.1.0 / v3.3.0 Telemetry & Fsnotify Control -->
+    <string name="hmkpm_dialog_feature_scan_ext">扩展扫描（值与游标）</string>
+    <string name="hmkpm_dialog_feature_scan_refine">内核态结果筛选</string>
+    <string name="hmkpm_dialog_feature_read_chain">内核态指针链解析</string>
+    <string name="hmkpm_dialog_feature_enum_regions">硬件页表区域枚举</string>
+    <string name="hmkpm_dialog_feature_enum_vmas">命名 VMA 枚举（第 2 层）</string>
+    <string name="hmkpm_dialog_feature_fsnotify">Procfs Fsnotify 过滤</string>
+    <string name="hmkpm_dialog_feature_fsnotify_ctl">Procfs Fsnotify 控制</string>
+    <string name="hmkpm_dialog_feature_af_filter">PTE_AF 页面过滤</string>
+    <string name="hmkpm_dialog_feature_io_flags">I/O 请求标志 (SKIP_UNACCESSED)</string>
+    <string name="hmkpm_dialog_kernel_version">内核版本</string>
+    <string name="hmkpm_dialog_mmu_geometry">MMU 参数</string>
+    <string name="hmkpm_dialog_sw_pan_mode">SW PAN 模式</string>
+    <string name="hmkpm_dialog_fsnotify_mode">Fsnotify 模式</string>
+    <string name="hmkpm_dialog_fsnotify_state_attached">已挂载</string>
+    <string name="hmkpm_dialog_fsnotify_state_standby">待机</string>
+    <string name="hmkpm_dialog_fsnotify_ctl_title">Procfs Fsnotify 控制</string>
+    <string name="hmkpm_dialog_fsnotify_mode_off">关闭</string>
+    <string name="hmkpm_dialog_fsnotify_mode_uids">指定 UID</string>
+    <string name="hmkpm_dialog_fsnotify_mode_global">全局</string>
+    <string name="hmkpm_dialog_fsnotify_uids_label">允许的 UID (%1$d/%2$d)</string>
+    <string name="hmkpm_dialog_fsnotify_uids_empty">未配置调用方 UID</string>
+    <string name="hmkpm_dialog_fsnotify_uid_root">UID 0 (Root)</string>
+    <string name="hmkpm_dialog_fsnotify_uid_app">应用 UID (%1$d)</string>
+    <string name="hmkpm_dialog_fsnotify_clear">清空</string>
+    <string name="hmkpm_dialog_fsnotify_select_apps">选择用户应用…</string>
+    <string name="hmkpm_fsnotify_picker_title">选择调用方应用</string>
+    <string name="hmkpm_fsnotify_picker_subtitle">将应用 UID 添加到 /proc fsnotify 允许列表</string>
+    <string name="hmkpm_fsnotify_picker_search_placeholder">按应用名、包名或 UID 搜索…</string>
+    <string name="hmkpm_fsnotify_picker_show_system">系统应用</string>
+    <string name="hmkpm_fsnotify_picker_limit_reached">已达到 %1$d 个调用方 UID 上限</string>
+    <string name="hmkpm_fsnotify_picker_empty">未找到匹配的应用。</string>
+    <string name="hmkpm_fsnotify_picker_apply">应用 (%1$d)</string>
+    <string name="hmkpm_fsnotify_remove_uid_cd">移除 UID</string>
+
+    <!-- Guided Process Banner -->
+    <string name="no_process_banner_title">未附加目标进程</string>
+    <string name="no_process_banner_desc">请在“进程”选项卡中选择一个正在运行的应用，然后再扫描或编辑内存。</string>
+    <string name="no_process_banner_action">选择进程</string>
+
+    <!-- Operator Explanations & Smart Input -->
+    <string name="memory_menu_value_not_required_placeholder">此运算符无需输入数值</string>
+    <string name="memory_menu_op_hint_equal">匹配等于输入值的地址</string>
+    <string name="memory_menu_op_hint_not_equal">匹配不等于输入值的地址</string>
+    <string name="memory_menu_op_hint_greater">匹配大于输入值的地址</string>
+    <string name="memory_menu_op_hint_less">匹配小于输入值的地址</string>
+    <string name="memory_menu_op_hint_greater_equal">匹配大于或等于输入值的地址</string>
+    <string name="memory_menu_op_hint_less_equal">匹配小于或等于输入值的地址</string>
+    <string name="memory_menu_op_hint_unknown">捕获所有常驻地址以便下次筛选比较变化（无需输入值）</string>
+    <string name="memory_menu_op_hint_increased">保留自上次扫描以来数值增加的地址（无需输入值）</string>
+    <string name="memory_menu_op_hint_decreased">保留自上次扫描以来数值减少的地址（无需输入值）</string>
+    <string name="memory_menu_op_hint_changed">保留自上次扫描以来数值发生变化的地址（无需输入值）</string>
+    <string name="memory_menu_op_hint_unchanged">保留数值保持不变的地址（无需输入值）</string>
+    <string name="memory_menu_op_hint_increased_by">保留精确增加所输入差值的地址</string>
+    <string name="memory_menu_op_hint_decreased_by">保留精确减少所输入差值的地址</string>
+
+    <!-- Checkpoints, Undo, Copy to Tab, Multi-Select & Pagination -->
+    <string name="memory_menu_save_checkpoint_button">保存状态</string>
+    <string name="memory_menu_checkpoint_saved_button">已保存 ✓</string>
+    <string name="memory_menu_checkpoint_saved_snackbar">搜索快照已保存，可通过“撤销”返回此状态。</string>
+    <string name="memory_menu_undo_button">撤销</string>
+    <string name="memory_menu_undo_button_with_count">撤销 (%1$d)</string>
+    <string name="memory_menu_undo_restored_snackbar">已恢复上一次筛选（%1$d 条匹配）</string>
+    <string name="memory_menu_copy_to_tab_button">到标签</string>
+    <string name="memory_menu_copy_to_tab_dialog_title">复制结果到搜索标签页</string>
+    <string name="memory_menu_copy_to_tab_dialog_desc_all">将当前搜索的全部 %1$d 条结果克隆到其他标签页以进行并行筛选。</string>
+    <string name="memory_menu_copy_to_tab_dialog_desc_items">将选中的 %1$d 条结果复制到新建或已有搜索标签页。</string>
+    <string name="memory_menu_copy_to_new_tab_option">+ 新建搜索标签页</string>
+    <string name="memory_menu_copy_to_new_tab_subtitle">使用这些结果创建一个独立的搜索标签页</string>
+    <string name="memory_menu_copy_to_existing_tab_option">%1$s (%2$d 条匹配)</string>
+    <string name="memory_menu_copy_to_existing_tab_subtitle">合并到此标签页且不重复添加已有地址</string>
+    <string name="memory_menu_copied_to_tab_snackbar">已将结果复制到 %1$s</string>
+    <string name="memory_menu_copy_item_to_tab_cd">复制结果到其他搜索标签页</string>
+    <string name="memory_menu_select_mode_button">选择</string>
+    <string name="memory_menu_select_mode_cancel">完成</string>
+    <string name="memory_menu_select_all_visible">全选</string>
+    <string name="memory_menu_selected_count_label">已选 %1$d 项</string>
+    <string name="memory_menu_send_selected_to_editor">到编辑</string>
+    <string name="memory_menu_added_selected_to_address_table_snackbar">已将 %1$d 条选中结果添加到地址表。</string>
+    <string name="memory_menu_load_more_button">加载更多 (+%1$d) • 当前 %2$d / %3$d</string>
+    <string name="memory_menu_step_badge">步骤 %1$d</string>
+    <string name="memory_menu_checkpoints_badge">已保存 %1$d</string>
+    <string name="memory_menu_previous_value_badge">上次: %1$s</string>
+
+    <!-- Friendly Scan Errors & Editor Ergonomics -->
+    <string name="memory_menu_friendly_error_empty_input">请为所选运算符输入搜索值，或改用相对/未知运算符。</string>
+    <string name="memory_menu_friendly_error_invalid_number">值“%1$s”对于所选数据类型 (%2$s) 无效。点击 (?) 查看语法示例。</string>
+    <string name="memory_menu_friendly_error_scan_failed">无法完成内存扫描。请确认目标进程仍在运行且 HMKPM 处于活跃状态。</string>
+    <string name="memory_menu_friendly_error_no_process">未附加目标进程。请先在“进程”选项卡中选择应用。</string>
+    <string name="memory_menu_friendly_error_process_stopped">已附加的进程不再运行。请在“进程”选项卡中重新附加。</string>
+    <string name="memory_menu_friendly_error_hmkpm_unavailable">HMKPM 内核模块不可用或无法响应。</string>
+    <string name="memory_menu_friendly_error_goto_failed">无法解析地址表达式“%1$s”。请检查十六进制地址、模块名或指针语法。</string>
+    <string name="address_table_header_actions">操作</string>
+    <string name="address_table_edit_hint">点击行或值进行编辑</string>
+    <string name="address_table_delete_item_cd">删除地址</string>
+
+    <!-- Bundled HMKPM Module Export & Kernel Scan Flags -->
+    <string name="hmkpm_export_card_title">HMKPM 模块 (v%1$s)</string>
+    <string name="hmkpm_export_card_missing_desc">将内置的 v%1$s .kpm 模块导出到内部存储，以便通过 KernelPatch、APatch 或 KPM-Manager 安装。</string>
+    <string name="hmkpm_export_card_mismatch_desc">当前版本锁定为 HMKPM v%1$s。请导出并加载内置的 .kpm 模块以匹配原生引擎 ABI。</string>
+    <string name="hmkpm_export_card_ready_desc">内置 HMKPM v%1$s 模块已就绪。如需重新安装，可导出副本至内部存储。</string>
+    <string name="hmkpm_export_button">导出 .kpm</string>
+    <string name="hmkpm_export_success">已将 %1$s 导出到内部存储。</string>
+    <string name="hmkpm_export_error">导出 .kpm 模块失败：%1$s</string>
+    <string name="hunt_settings_kernel_low_contention">低竞争锁模式</string>
+    <string name="hunt_settings_kernel_skip_unaccessed">跳过未访问页 (PTE_AF)</string>
 </resources>
